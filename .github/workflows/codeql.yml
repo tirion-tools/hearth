@@ -28,7 +28,7 @@ jobs:
           - language: python
             build-mode: none
           - language: rust
-            build-mode: autobuild
+            build-mode: none
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust wasm32-wasip1 target for Rust CodeQL autobuild
