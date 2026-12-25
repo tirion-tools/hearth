@@ -38,6 +38,8 @@ rustup target add wasm32-unknown-unknown
 node browser-extension/test-wasm.mjs
 ```
 
+Want the architecture, detection mechanisms, cryptography, and threat model at a glance? See [TECHNICAL.md](TECHNICAL.md).
+
 ## Related Tirion projects
 
 - [Tirion Minuki](https://github.com/tirion-tools/minuki): Static command behavior engine (`libminuki`), CLI, shell hooks, and GitHub Repo Shield Action.

@@ -14,6 +14,7 @@
 //!   hard protection against ever freezing OS/desktop/browser processes.
 
 pub mod allowlist;
+pub mod browser_integrity;
 pub mod canary;
 pub mod contain;
 pub mod correlate;
@@ -21,6 +22,10 @@ pub mod egress;
 pub mod vault_paths;
 
 pub use allowlist::{OriginRisk, ProcessClass, ProcessIdentity, classify_process, is_anti_brick_protected};
+pub use browser_integrity::{
+    BrowserIntegrityAlert, BrowserIntegrityRule, assess_browser_lineage_and_flags,
+    assess_browser_modules, is_browser_process_name, list_process_module_paths,
+};
 pub use canary::{CanaryFile, CanaryKind, CanarySet, plant_default_canaries, plant_canaries_in};
 pub use contain::{
     ContainmentAction, ContainmentMode, ContainmentOutcome, contain_process, enforce_rmm_policy,

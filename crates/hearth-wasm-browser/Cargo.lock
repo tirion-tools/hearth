@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-intel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-wasm-browser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hearth-intel",
  "serde",

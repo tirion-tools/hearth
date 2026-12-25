@@ -98,6 +98,11 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         allow_rmm: Vec<String>,
     },
+    /// Check currently running browser processes for App-Bound Encryption bypass, remote-debug harvesting, or DLL/.so injection.
+    ScanBrowsers {
+        #[arg(long)]
+        json: bool,
+    },
     /// View or update the HMAC-signed remote-control policy (ideal for protecting a parent's PC).
     RmmPolicy {
         #[command(subcommand)]
@@ -200,6 +205,24 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::ScanBrowsers { json } => {
+            let alerts = scan_running_browser_integrity();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&alerts).unwrap_or_else(|_| "[]".to_string())
+                );
+            } else if alerts.is_empty() {
+                println!("All running browser processes look clean (no hidden debug harvest or injected modules).");
+            } else {
+                println!("Warning: {} browser integrity alert(s) detected:", alerts.len());
+                for a in &alerts {
+                    println!("  - [PID {}] {}: {}", a.pid, a.title, a.plain_summary);
+                    println!("    Action: {}", a.action);
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Commands::RmmPolicy { action } => match handle_rmm_policy_cmd(action) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -287,6 +310,52 @@ fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn scan_running_browser_integrity() -> Vec<hearth_vault::BrowserIntegrityAlert> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut alerts = Vec::new();
+    for (pid, proc_) in sys.processes() {
+        let name = proc_.name().to_string_lossy().into_owned();
+        if !hearth_vault::is_browser_process_name(&name) {
+            continue;
+        }
+        let browser = ProcessIdentity {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name,
+            exe_path: proc_.exe().map(|p| p.to_string_lossy().into_owned()),
+            cmdline: proc_
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect(),
+        };
+        let parent = proc_.parent().and_then(|ppid| {
+            sys.process(ppid).map(|p| ProcessIdentity {
+                pid: ppid.as_u32(),
+                ppid: p.parent().map(|gp| gp.as_u32()),
+                name: p.name().to_string_lossy().into_owned(),
+                exe_path: p.exe().map(|e| e.to_string_lossy().into_owned()),
+                cmdline: p
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        });
+
+        alerts.extend(hearth_vault::assess_browser_lineage_and_flags(
+            &browser,
+            parent.as_ref(),
+        ));
+        let modules = hearth_vault::list_process_module_paths(browser.pid);
+        if let Some(mod_alert) = hearth_vault::assess_browser_modules(&browser, &modules) {
+            alerts.push(mod_alert);
+        }
+    }
+    alerts
 }
 
 fn scan_running_rmm_processes(
@@ -390,6 +459,7 @@ fn run_watch_loop(
     let mut engine = CorrelationEngine::new();
     let mut seen_alerts: HashSet<(u32, String)> = HashSet::new();
     let mut seen_rmm_pids: HashSet<u32> = HashSet::new();
+    let mut seen_browser_alerts: HashSet<(u32, hearth_vault::BrowserIntegrityRule)> = HashSet::new();
     let mut last_self_check_secs: u64 = 0;
 
     loop {
@@ -469,6 +539,18 @@ fn run_watch_loop(
                         eprintln!("  Family Helper Note: {note}");
                     }
                     eprintln!("  Action: {}", hit.alert.action);
+                }
+            }
+
+            // Browser App-Bound Encryption & injected-module integrity check (BLINDINGCAN / ChromElevator)
+            for b_alert in scan_running_browser_integrity() {
+                if seen_browser_alerts.insert((b_alert.pid, b_alert.rule)) {
+                    eprintln!(
+                        "[HEARTH BROWSER INTEGRITY · {:?}] {} (PID {})",
+                        b_alert.severity, b_alert.title, b_alert.pid
+                    );
+                    eprintln!("  {}", b_alert.plain_summary);
+                    eprintln!("  Action: {}", b_alert.action);
                 }
             }
         }

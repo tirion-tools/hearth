@@ -279,3 +279,101 @@ fn redteam_rmm_auto_deny_terminates_disposable_child_process() {
     let status = child.wait().expect("reap terminated child");
     assert!(!status.success(), "child should have been terminated by signal");
 }
+
+#[test]
+fn redteam_catches_lazarus_blindingcan_chromelevator_and_injected_browser_modules() {
+    use hearth_vault::{
+        BrowserIntegrityRule, ProcessIdentity, assess_browser_lineage_and_flags,
+        assess_browser_modules,
+    };
+
+    // 1. Lazarus BLINDINGCAN / ChromElevator spawning headless Edge with remote debugging from a spoofed OpenAI/Temp folder
+    let loader_parent = ProcessIdentity {
+        pid: 4200,
+        ppid: Some(1000),
+        name: "openai_helper.exe".to_string(),
+        exe_path: Some(r"C:\Users\Target\AppData\Local\Temp\OpenAI\openai_helper.exe".to_string()),
+        cmdline: vec![],
+    };
+    let hijacked_edge = ProcessIdentity {
+        pid: 4201,
+        ppid: Some(4200),
+        name: "msedge.exe".to_string(),
+        exe_path: Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string()),
+        cmdline: vec![
+            "msedge.exe".to_string(),
+            "--headless".to_string(),
+            "--remote-debugging-port=9222".to_string(),
+            r"--user-data-dir=C:\Users\Target\AppData\Local\Microsoft\Edge\User Data".to_string(),
+        ],
+    };
+    let alerts = assess_browser_lineage_and_flags(&hijacked_edge, Some(&loader_parent));
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.rule == BrowserIntegrityRule::RemoteDebuggingHarvest),
+        "missed remote-debugging harvest: {alerts:?}"
+    );
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.rule == BrowserIntegrityRule::AbnormalBrowserParent),
+        "missed abnormal staged parent: {alerts:?}"
+    );
+
+    // 2. Reflective / sideloaded ChromElevator DLL injected into live Chrome
+    let injected = assess_browser_modules(
+        &hijacked_edge,
+        &[
+            r"C:\Windows\System32\kernel32.dll".to_string(),
+            r"C:\Users\Target\Downloads\chromelevator.dll".to_string(),
+        ],
+    )
+    .expect("must catch Downloads/ChromElevator DLL injected into browser");
+    assert_eq!(injected.rule, BrowserIntegrityRule::InjectedBrowserModule);
+
+    // 3. Linux memfd / /dev/shm injected .so into Chrome
+    let linux_chrome = ProcessIdentity {
+        pid: 5500,
+        ppid: Some(1),
+        name: "chrome".to_string(),
+        exe_path: Some("/opt/google/chrome/chrome".to_string()),
+        cmdline: vec!["/opt/google/chrome/chrome".to_string()],
+    };
+    let linux_injected = assess_browser_modules(
+        &linux_chrome,
+        &[
+            "/usr/lib/x86_64-linux-gnu/libc.so.6".to_string(),
+            "/dev/shm/stealer.so (deleted)".to_string(),
+        ],
+    )
+    .expect("must catch /dev/shm deleted .so injected into Chrome");
+    assert_eq!(linux_injected.rule, BrowserIntegrityRule::InjectedBrowserModule);
+
+    // 4. Benign normal Chrome launched by explorer.exe / systemd with normal system libraries stays quiet
+    let explorer = ProcessIdentity {
+        pid: 1200,
+        ppid: Some(500),
+        name: "explorer.exe".to_string(),
+        exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+        cmdline: vec![],
+    };
+    let normal_chrome = ProcessIdentity {
+        pid: 1201,
+        ppid: Some(1200),
+        name: "chrome.exe".to_string(),
+        exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+        cmdline: vec!["chrome.exe".to_string(), "https://tirion.tools".to_string()],
+    };
+    assert!(assess_browser_lineage_and_flags(&normal_chrome, Some(&explorer)).is_empty());
+    assert!(
+        assess_browser_modules(
+            &normal_chrome,
+            &[
+                r"C:\Windows\System32\ntdll.dll".to_string(),
+                r"C:\Program Files\Google\Chrome\Application\chrome.dll".to_string(),
+            ]
+        )
+        .is_none()
+    );
+}
