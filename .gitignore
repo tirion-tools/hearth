@@ -1,0 +1,9 @@
+/target
+/crates/hearth-wasm-browser/target
+/browser-extension/wasm/
+/dist
+**/*.rs.bk
+*.profraw
+.DS_Store
+__pycache__/
+*.pyc

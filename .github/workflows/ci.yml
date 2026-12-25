@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    name: Linux Rust + Wasm + Browser Shield
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1,wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace crates
+        run: cargo test --workspace --release
+      - name: Test hearth-wasm-browser host crate
+        run: cargo test --manifest-path crates/hearth-wasm-browser/Cargo.toml --release
+      - name: Build Wasm browser engine and run end-to-end JS tests
+        run: |
+          ./browser-extension/build.sh
+          for f in browser-extension/*.js; do node --check "$f"; done
+          node browser-extension/test-wasm.mjs
+      - name: Verify Ubuntu .deb packaging script
+        run: |
+          set -euo pipefail
+          cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          ./packaging/linux/build-deb.sh "$VER" target/release /tmp/hearth-deb-check
+          dpkg-deb --info "/tmp/hearth-deb-check/hearth_${VER}_amd64.deb"
+          dpkg-deb --contents "/tmp/hearth-deb-check/hearth_${VER}_amd64.deb"
+
+  windows:
+    name: Windows Build & Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & test workspace on Windows
+        run: cargo test --workspace --release
+      - name: Verify Windows Inno Setup installer compilation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path dist-win-check | Out-Null
+          $outDir = (Resolve-Path dist-win-check).Path
+          & $iscc "/DMyAppVersion=0.0.0-ci" "/O$outDir" "packaging\windows\hearth.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  security-audit:
+    name: RustSec Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit

@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux binaries, .deb & Browser Shield
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1,wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          ./browser-extension/build.sh
+          node browser-extension/test-wasm.mjs
+
+      - name: Package Ubuntu .deb, tar.gz, and Browser Shield zip
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          mkdir -p dist
+
+          ./packaging/linux/build-deb.sh "$VER" target/release dist
+
+          tar -C target/release -czf "dist/hearth-${TAG}-linux-x86_64.tar.gz" \
+            hearth-desktop hearth-guard hearth-vault hearth-radar
+
+          (cd browser-extension && zip -r "../dist/hearth-browser-shield-${TAG}.zip" \
+            manifest.json background.js content-bridge.js content-main.js \
+            popup.html popup.js wasm-bridge.js icons/ wasm/hearth_wasm_browser.wasm)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-windows:
+    name: Build Windows binaries & installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+
+      - name: Build Inno Setup installer & zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          $outDir = (Resolve-Path dist).Path
+          & $iscc "/DMyAppVersion=$ver" "/O$outDir" "packaging\windows\hearth.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Compress-Archive -Path `
+            target\release\hearth-desktop.exe, `
+            target\release\hearth-guard.exe, `
+            target\release\hearth-vault.exe, `
+            target\release\hearth-radar.exe `
+            -DestinationPath "dist\hearth-$tag-windows-x86_64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  publish:
+    name: Sign checksums & publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/*
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" artifacts/* \
+            --title "Tirion Hearth ${TAG}" \
+            --generate-notes
