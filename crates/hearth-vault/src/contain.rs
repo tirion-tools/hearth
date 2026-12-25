@@ -26,6 +26,7 @@ pub enum ContainmentAction {
     AlertOnly,
     SkippedProtected,
     Frozen,
+    Terminated,
     Failed,
 }
 
@@ -131,6 +132,138 @@ pub fn record_incident(alert: &VaultAlert, outcome: &ContainmentOutcome) -> Resu
     let record = serde_json::json!({
         "alert": alert,
         "containment": outcome,
+    });
+    let line = format!(
+        "{}\n",
+        serde_json::to_string(&record).map_err(|e| e.to_string())?
+    );
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(path)
+}
+
+/// Enforce the configured remote-control (LOLRMM) policy on a matched process.
+///
+/// - `RmmPolicyMode::Warn`: returns `AlertOnly` without touching the process.
+/// - `RmmPolicyMode::AutoDeny`: enforces hard anti-brick guardrails, then terminates the
+///   remote-control app immediately so a scammer cannot take over the screen.
+pub fn enforce_rmm_policy(
+    proc_info: &ProcessIdentity,
+    mode: hearth_selfdefense::integrity::RmmPolicyMode,
+) -> ContainmentOutcome {
+    if mode == hearth_selfdefense::integrity::RmmPolicyMode::Warn {
+        return ContainmentOutcome {
+            action: ContainmentAction::AlertOnly,
+            detail: "rmm policy is set to warn".to_string(),
+        };
+    }
+
+    let (class, _) = classify_process(proc_info);
+    if is_anti_brick_protected(proc_info) || matches!(class, ProcessClass::SystemProtected) {
+        return ContainmentOutcome {
+            action: ContainmentAction::SkippedProtected,
+            detail: format!(
+                "refused to terminate protected process pid={} ({})",
+                proc_info.pid, proc_info.name
+            ),
+        };
+    }
+
+    terminate_os_process(proc_info.pid)
+}
+
+#[cfg(unix)]
+fn terminate_os_process(pid: u32) -> ContainmentOutcome {
+    // Try graceful SIGTERM first, then escalate to SIGKILL if still alive.
+    let term = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    match term {
+        Ok(st) if st.success() => {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+            ContainmentOutcome {
+                action: ContainmentAction::Terminated,
+                detail: format!("terminated unrecognized remote-control process pid={pid}"),
+            }
+        }
+        Ok(st) => ContainmentOutcome {
+            action: ContainmentAction::Failed,
+            detail: format!("kill -TERM pid={pid} exited with {st}"),
+        },
+        Err(e) => ContainmentOutcome {
+            action: ContainmentAction::Failed,
+            detail: format!("failed to invoke kill -TERM: {e}"),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn terminate_os_process(pid: u32) -> ContainmentOutcome {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return ContainmentOutcome {
+            action: ContainmentAction::Failed,
+            detail: format!("OpenProcess failed for pid={pid}"),
+        };
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) } != 0;
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok {
+        ContainmentOutcome {
+            action: ContainmentAction::Terminated,
+            detail: format!("terminated unrecognized remote-control process pid={pid}"),
+        }
+    } else {
+        ContainmentOutcome {
+            action: ContainmentAction::Failed,
+            detail: format!("TerminateProcess failed for pid={pid}"),
+        }
+    }
+}
+
+/// Append an RMM scam-interrupter incident to `~/.config/hearth/vault-incidents.jsonl`.
+pub fn record_rmm_incident(
+    pid: u32,
+    rmm_alert: &hearth_intel::RmmAlert,
+    outcome: &ContainmentOutcome,
+    family_helper_note: Option<&str>,
+) -> Result<PathBuf, String> {
+    let dir = directories::ProjectDirs::from("tools", "tirion", "hearth")
+        .map(|d| d.config_dir().to_path_buf())
+        .ok_or_else(|| "cannot resolve Hearth config directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create config dir: {e}"))?;
+    let path = dir.join("vault-incidents.jsonl");
+
+    let record = serde_json::json!({
+        "kind": "rmm_scam_guard",
+        "pid": pid,
+        "rmm_alert": rmm_alert,
+        "containment": outcome,
+        "family_helper_note": family_helper_note,
     });
     let line = format!(
         "{}\n",

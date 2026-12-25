@@ -39,6 +39,17 @@ pub fn compute_self_exe_sha256() -> Result<String, String> {
     sha256_file_hex(&exe)
 }
 
+/// Policy for unrecognized remote-control / RMM apps (AnyDesk, ScreenConnect, Quick Assist, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RmmPolicyMode {
+    /// Warn in plain English when an unrecognized remote-control app starts.
+    #[default]
+    Warn,
+    /// Automatically terminate unrecognized remote-control apps (ideal for protecting parents' PCs).
+    AutoDeny,
+}
+
 /// Protection state persisted under HMAC-SHA256 tamper protection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionPolicy {
@@ -48,6 +59,12 @@ pub struct ProtectionPolicy {
     pub vault_enforce: bool,
     pub radar_enabled: bool,
     pub tamper_lock: bool,
+    #[serde(default)]
+    pub rmm_policy: RmmPolicyMode,
+    #[serde(default)]
+    pub rmm_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub family_helper_note: Option<String>,
 }
 
 impl Default for ProtectionPolicy {
@@ -59,6 +76,9 @@ impl Default for ProtectionPolicy {
             vault_enforce: false,
             radar_enabled: true,
             tamper_lock: true,
+            rmm_policy: RmmPolicyMode::Warn,
+            rmm_allowed_tools: Vec::new(),
+            family_helper_note: None,
         }
     }
 }

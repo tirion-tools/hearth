@@ -22,7 +22,10 @@ pub mod vault_paths;
 
 pub use allowlist::{OriginRisk, ProcessClass, ProcessIdentity, classify_process, is_anti_brick_protected};
 pub use canary::{CanaryFile, CanaryKind, CanarySet, plant_default_canaries, plant_canaries_in};
-pub use contain::{ContainmentAction, ContainmentMode, ContainmentOutcome, contain_process};
+pub use contain::{
+    ContainmentAction, ContainmentMode, ContainmentOutcome, contain_process, enforce_rmm_policy,
+    record_rmm_incident,
+};
 pub use correlate::{
     CorrelationEngine, ExposureLevel, IncidentSeverity, RecoveryStep, VaultAlert, VaultEvent,
     VaultEventKind, VaultRuleId, build_recovery_playbook,

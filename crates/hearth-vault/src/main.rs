@@ -4,10 +4,15 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use hearth_selfdefense::integrity::{
+    ProtectionPolicy, RmmPolicyMode, load_and_verify_policy, load_or_create_hmac_key,
+    save_protected_policy,
+};
 use hearth_vault::{
-    ContainmentMode, CorrelationEngine, VaultAlert, VaultEvent, VaultEventKind, contain_process,
-    discover_real_vault_paths, egress, list_outbound_connections, plant_default_canaries,
+    ContainmentMode, CorrelationEngine, ProcessIdentity, VaultAlert, VaultEvent, VaultEventKind,
+    contain_process, discover_real_vault_paths, egress, enforce_rmm_policy,
+    list_outbound_connections, plant_default_canaries, record_rmm_incident,
 };
 use notify::{EventKind, RecursiveMode, Watcher};
 
@@ -20,6 +25,45 @@ use notify::{EventKind, RecursiveMode, Watcher};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRmmMode {
+    Warn,
+    AutoDeny,
+}
+
+impl From<CliRmmMode> for RmmPolicyMode {
+    fn from(m: CliRmmMode) -> Self {
+        match m {
+            CliRmmMode::Warn => RmmPolicyMode::Warn,
+            CliRmmMode::AutoDeny => RmmPolicyMode::AutoDeny,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RmmPolicyCommand {
+    /// Display the current HMAC-verified remote-control policy.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure remote-control app protection (warn or auto-deny, trusted allowlist, family helper note).
+    Set {
+        /// Policy mode: `warn` (alert only) or `auto-deny` (immediately close unrecognized remote-control apps).
+        #[arg(long, value_enum)]
+        mode: CliRmmMode,
+        /// Comma-separated trusted LOLRMM tool IDs (e.g. `rustdesk,teamviewer`). Omit or pass empty to allow none.
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// Optional plain-English note shown if a remote-control app is blocked (e.g. family phone number).
+        #[arg(long)]
+        helper_note: Option<String>,
+        /// Clear any saved family helper note.
+        #[arg(long)]
+        clear_helper_note: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -39,7 +83,10 @@ enum Commands {
         /// Polling interval in milliseconds for open-fd and outbound socket correlation.
         #[arg(long, default_value_t = 500)]
         poll_ms: u64,
-        /// Comma-separated LOLRMM tool IDs explicitly trusted by the user (e.g. `rustdesk,teamviewer`).
+        /// Override remote-control policy mode for this run (`warn` or `auto-deny`).
+        #[arg(long, value_enum)]
+        rmm_mode: Option<CliRmmMode>,
+        /// Extra comma-separated LOLRMM tool IDs trusted for this run (merged with saved policy).
         #[arg(long, value_delimiter = ',')]
         allow_rmm: Vec<String>,
     },
@@ -50,6 +97,11 @@ enum Commands {
         /// Comma-separated LOLRMM tool IDs explicitly trusted by the user.
         #[arg(long, value_delimiter = ',')]
         allow_rmm: Vec<String>,
+    },
+    /// View or update the HMAC-signed remote-control policy (ideal for protecting a parent's PC).
+    RmmPolicy {
+        #[command(subcommand)]
+        action: RmmPolicyCommand,
     },
 }
 
@@ -109,6 +161,7 @@ fn main() -> ExitCode {
         Commands::Watch {
             enforce,
             poll_ms,
+            rmm_mode,
             allow_rmm,
         } => {
             let mode = if enforce {
@@ -119,6 +172,7 @@ fn main() -> ExitCode {
             if let Err(e) = run_watch_loop(
                 mode,
                 Duration::from_millis(poll_ms.clamp(200, 5000)),
+                rmm_mode.map(Into::into),
                 &allow_rmm,
             ) {
                 eprintln!("hearth-vault watch error: {e}");
@@ -137,29 +191,126 @@ fn main() -> ExitCode {
                 println!("No unrecognized remote-control (RMM) apps are currently running.");
             } else {
                 println!("Warning: {} remote-control app(s) detected:", hits.len());
-                for (pid, hit) in &hits {
+                for (proc_info, hit) in &hits {
                     println!(
                         "  - PID {} ({}): {} — {}",
-                        pid, hit.display_name, hit.alert.title, hit.alert.action
+                        proc_info.pid, hit.display_name, hit.alert.title, hit.alert.action
                     );
                 }
             }
             ExitCode::SUCCESS
         }
+        Commands::RmmPolicy { action } => match handle_rmm_policy_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rmm-policy error: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
-fn scan_running_rmm_processes(allowed_ids: &[String]) -> Vec<(u32, hearth_intel::RmmAlert)> {
+fn hearth_config_dir() -> Result<PathBuf, String> {
+    directories::ProjectDirs::from("tools", "tirion", "hearth")
+        .map(|d| d.config_dir().to_path_buf())
+        .ok_or_else(|| "cannot resolve Hearth config dir".to_string())
+}
+
+fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {
+    let cfg_dir = hearth_config_dir()?;
+    let key_path = cfg_dir.join("selfdefense.key");
+    let policy_path = cfg_dir.join("policy.json");
+    let hmac_key = load_or_create_hmac_key(&key_path)?;
+
+    let existing = if policy_path.exists() {
+        load_and_verify_policy(&policy_path, &hmac_key, 0)
+            .map_err(|t| format!("tampered policy file detected: {}", t.plain_summary))?
+    } else {
+        ProtectionPolicy::default()
+    };
+
+    match action {
+        RmmPolicyCommand::Show { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "rmm_policy": existing.rmm_policy,
+                        "rmm_allowed_tools": existing.rmm_allowed_tools,
+                        "family_helper_note": existing.family_helper_note,
+                        "seq": existing.seq,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("Hearth Remote-Control (RMM) Policy (HMAC-SHA256 locked)");
+                println!("  Mode: {:?}", existing.rmm_policy);
+                println!(
+                    "  Allowed tools: {}",
+                    if existing.rmm_allowed_tools.is_empty() {
+                        "none".to_string()
+                    } else {
+                        existing.rmm_allowed_tools.join(", ")
+                    }
+                );
+                if let Some(note) = &existing.family_helper_note {
+                    println!("  Family helper note: {note}");
+                }
+            }
+            Ok(())
+        }
+        RmmPolicyCommand::Set {
+            mode,
+            allow,
+            helper_note,
+            clear_helper_note,
+        } => {
+            let mut next = existing;
+            next.seq = next.seq.saturating_add(1);
+            next.rmm_policy = mode.into();
+            next.rmm_allowed_tools = allow
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if clear_helper_note {
+                next.family_helper_note = None;
+            } else if let Some(note) = helper_note {
+                let clean = note.trim().to_string();
+                next.family_helper_note = if clean.is_empty() { None } else { Some(clean) };
+            }
+            save_protected_policy(&policy_path, &next, &hmac_key)?;
+            println!(
+                "Saved HMAC-verified remote-control policy (mode={:?}, allowed={:?}, seq={}).",
+                next.rmm_policy, next.rmm_allowed_tools, next.seq
+            );
+            Ok(())
+        }
+    }
+}
+
+fn scan_running_rmm_processes(
+    allowed_ids: &[String],
+) -> Vec<(ProcessIdentity, hearth_intel::RmmAlert)> {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let mut hits = Vec::new();
     for (pid, proc_) in sys.processes() {
-        let name = proc_.name().to_string_lossy();
-        let exe = proc_.exe().map(|p| p.to_string_lossy().into_owned());
+        let name = proc_.name().to_string_lossy().into_owned();
+        let exe_str = proc_.exe().map(|p| p.to_string_lossy().into_owned());
         if let Some(alert) =
-            hearth_intel::assess_rmm_process(&name, exe.as_deref(), allowed_ids)
+            hearth_intel::assess_rmm_process(&name, exe_str.as_deref(), allowed_ids)
         {
-            hits.push((pid.as_u32(), alert));
+            hits.push((
+                ProcessIdentity {
+                    pid: pid.as_u32(),
+                    ppid: proc_.parent().map(|p| p.as_u32()),
+                    name,
+                    exe_path: exe_str,
+                    cmdline: Vec::new(),
+                },
+                alert,
+            ));
         }
     }
     hits
@@ -168,19 +319,31 @@ fn scan_running_rmm_processes(allowed_ids: &[String]) -> Vec<(u32, hearth_intel:
 fn run_watch_loop(
     mode: ContainmentMode,
     poll_interval: Duration,
-    allowed_rmm: &[String],
+    rmm_mode_override: Option<RmmPolicyMode>,
+    cli_allowed_rmm: &[String],
 ) -> Result<(), String> {
     // Apply OS-level anti-tamper self-defense (Linux PR_SET_DUMPABLE=0 / Windows Process DACL)
     let _sd = hearth_selfdefense::process::harden_current_process();
     let self_exe = std::env::current_exe().ok();
     let startup_sha256 = hearth_selfdefense::integrity::compute_self_exe_sha256().unwrap_or_default();
 
-    let cfg_dir = directories::ProjectDirs::from("tools", "tirion", "hearth")
-        .map(|d| d.config_dir().to_path_buf())
-        .ok_or_else(|| "cannot resolve Hearth config dir".to_string())?;
-    let hmac_key = hearth_selfdefense::integrity::load_or_create_hmac_key(
-        &cfg_dir.join("selfdefense.key"),
-    )?;
+    let cfg_dir = hearth_config_dir()?;
+    let policy_path = cfg_dir.join("policy.json");
+    let hmac_key = load_or_create_hmac_key(&cfg_dir.join("selfdefense.key"))?;
+    let mut active_policy = if policy_path.exists() {
+        match load_and_verify_policy(&policy_path, &hmac_key, 0) {
+            Ok(p) => p,
+            Err(tamper) => {
+                eprintln!("[HEARTH SELF-DEFENSE] {} — {}", tamper.title, tamper.plain_summary);
+                ProtectionPolicy::default()
+            }
+        }
+    } else {
+        let default_policy = ProtectionPolicy::default();
+        let _ = save_protected_policy(&policy_path, &default_policy, &hmac_key);
+        default_policy
+    };
+    let mut min_policy_seq = active_policy.seq;
     let run_dir = cfg_dir.join("run");
     let signal_guard = hearth_selfdefense::signal_guard::SignalGuard::install(
         run_dir.join("hearth-vault.shutdown.token"),
@@ -267,11 +430,44 @@ fn run_watch_loop(
                     canaries = healed;
                 }
             }
-            // LOLRMM remote-access scam interrupter check
-            for (pid, hit) in scan_running_rmm_processes(allowed_rmm) {
-                if seen_rmm_pids.insert(pid) {
-                    eprintln!("[HEARTH RMM SCAM GUARD] {} (PID {})", hit.alert.title, pid);
+            // Reload HMAC-verified policy (fail closed on tampering or rollback!)
+            if policy_path.exists() {
+                match load_and_verify_policy(&policy_path, &hmac_key, min_policy_seq) {
+                    Ok(p) => {
+                        min_policy_seq = p.seq;
+                        active_policy = p;
+                    }
+                    Err(tamper) => {
+                        eprintln!(
+                            "[HEARTH SELF-DEFENSE] {} — {} (keeping previous policy locked)",
+                            tamper.title, tamper.plain_summary
+                        );
+                    }
+                }
+            }
+
+            // LOLRMM remote-access scam interrupter check (warn or auto-deny)
+            let effective_rmm_mode = rmm_mode_override.unwrap_or(active_policy.rmm_policy);
+            let mut effective_allowed = active_policy.rmm_allowed_tools.clone();
+            effective_allowed.extend(cli_allowed_rmm.iter().cloned());
+
+            for (proc_info, hit) in scan_running_rmm_processes(&effective_allowed) {
+                if seen_rmm_pids.insert(proc_info.pid) {
+                    let outcome = enforce_rmm_policy(&proc_info, effective_rmm_mode);
+                    let _ = record_rmm_incident(
+                        proc_info.pid,
+                        &hit,
+                        &outcome,
+                        active_policy.family_helper_note.as_deref(),
+                    );
+                    eprintln!(
+                        "[HEARTH RMM GUARD · {:?}] {} (PID {} -> {:?})",
+                        effective_rmm_mode, hit.alert.title, proc_info.pid, outcome.action
+                    );
                     eprintln!("  {}", hit.alert.summary);
+                    if let Some(note) = &active_policy.family_helper_note {
+                        eprintln!("  Family Helper Note: {note}");
+                    }
                     eprintln!("  Action: {}", hit.alert.action);
                 }
             }

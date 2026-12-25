@@ -13,7 +13,7 @@ Local, free, open-source protection for your web browser, saved passwords, clipb
 ## What it catches
 
 - **Browser scams and checkout skimmers:** Stops fake fullscreen virus alarms, hidden credit-card skimmers at checkout, fake "Verify you are human" copy-paste traps, fake in-page login popups, and look-alike websites.
-- **Remote-control scams:** Warns in plain English if a remote-access app (AnyDesk, ScreenConnect, Quick Assist, TeamViewer, RustDesk, UltraViewer) starts unexpectedly, with an allowlist for trusted family helpers.
+- **Remote-control scams:** Warns or automatically blocks remote-access apps (AnyDesk, ScreenConnect, Quick Assist, TeamViewer, RustDesk, UltraViewer) when they start unexpectedly. Ideal for protecting a parent's PC while allowlisting your own trusted support tool (`hearth-vault rmm-policy set --mode auto-deny --allow rustdesk --helper-note "Call me before letting anyone onto this computer."`).
 - **Password stealers:** Plants decoy login files beside your real browser and SSH vaults to catch infostealers immediately, and walks you through clear recovery steps from your phone if a real vault is touched.
 - **Unpatched home devices:** Checks your PC, browsers, iPhones, routers, and cameras on your local Wi-Fi against a signed security advisory list updated every 6 hours.
 

@@ -174,3 +174,108 @@ fn live_linux_open_fd_detection_and_safe_sigstop_containment_on_test_child() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redteam_rmm_auto_deny_policy_respects_warn_anti_brick_and_hmac_tamper_lock() {
+    use hearth_selfdefense::integrity::{
+        ProtectionPolicy, RmmPolicyMode, load_and_verify_policy, load_or_create_hmac_key,
+        save_protected_policy,
+    };
+    use hearth_vault::{ContainmentAction, ProcessIdentity, enforce_rmm_policy};
+
+    // 1. Warn mode never kills anything
+    let fake_anydesk = ProcessIdentity {
+        pid: 999_991,
+        ppid: None,
+        name: "AnyDesk.exe".to_string(),
+        exe_path: Some("/tmp/AnyDesk.exe".to_string()),
+        cmdline: Vec::new(),
+    };
+    assert_eq!(
+        enforce_rmm_policy(&fake_anydesk, RmmPolicyMode::Warn).action,
+        ContainmentAction::AlertOnly
+    );
+
+    // 2. AutoDeny mode refuses to touch PID 1 or current process (anti-brick safety rail)
+    let pid1 = ProcessIdentity {
+        pid: 1,
+        ppid: None,
+        name: "AnyDesk".to_string(),
+        exe_path: None,
+        cmdline: Vec::new(),
+    };
+    assert_eq!(
+        enforce_rmm_policy(&pid1, RmmPolicyMode::AutoDeny).action,
+        ContainmentAction::SkippedProtected
+    );
+    let self_proc = ProcessIdentity {
+        pid: std::process::id(),
+        ppid: None,
+        name: "AnyDesk".to_string(),
+        exe_path: None,
+        cmdline: Vec::new(),
+    };
+    assert_eq!(
+        enforce_rmm_policy(&self_proc, RmmPolicyMode::AutoDeny).action,
+        ContainmentAction::SkippedProtected
+    );
+
+    // 3. HMAC-protected family AutoDeny policy rejects unauthorized tampering on disk
+    let dir = std::env::temp_dir().join(format!("hearth-rmm-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = load_or_create_hmac_key(&dir.join("selfdefense.key")).unwrap();
+    let policy_path = dir.join("policy.json");
+
+    let mut family_policy = ProtectionPolicy::default();
+    family_policy.seq = 2;
+    family_policy.rmm_policy = RmmPolicyMode::AutoDeny;
+    family_policy.rmm_allowed_tools = vec!["rustdesk".to_string()];
+    family_policy.family_helper_note = Some("Call Arun at 555-0142 first.".to_string());
+    save_protected_policy(&policy_path, &family_policy, &key).unwrap();
+
+    let loaded = load_and_verify_policy(&policy_path, &key, 2).unwrap();
+    assert_eq!(loaded.rmm_policy, RmmPolicyMode::AutoDeny);
+    assert_eq!(loaded.rmm_allowed_tools, vec!["rustdesk"]);
+    assert_eq!(
+        loaded.family_helper_note.as_deref(),
+        Some("Call Arun at 555-0142 first.")
+    );
+
+    // Scammer/malware edits policy.json directly trying to flip auto_deny -> warn
+    let tampered = std::fs::read_to_string(&policy_path)
+        .unwrap()
+        .replace("auto_deny", "warn");
+    std::fs::write(&policy_path, tampered).unwrap();
+    assert!(
+        load_and_verify_policy(&policy_path, &key, 2).is_err(),
+        "HMAC must reject unauthorized edit flipping auto_deny to warn"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn redteam_rmm_auto_deny_terminates_disposable_child_process() {
+    use hearth_selfdefense::integrity::RmmPolicyMode;
+    use hearth_vault::{ContainmentAction, ProcessIdentity, enforce_rmm_policy};
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+
+    let proc_info = ProcessIdentity {
+        pid,
+        ppid: Some(std::process::id()),
+        name: "anydesk".to_string(),
+        exe_path: Some("/tmp/anydesk".to_string()),
+        cmdline: Vec::new(),
+    };
+    let out = enforce_rmm_policy(&proc_info, RmmPolicyMode::AutoDeny);
+    assert_eq!(out.action, ContainmentAction::Terminated, "got: {out:?}");
+    let status = child.wait().expect("reap terminated child");
+    assert!(!status.success(), "child should have been terminated by signal");
+}
