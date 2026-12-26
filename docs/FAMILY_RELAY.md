@@ -2,21 +2,22 @@
 
 Tirion Hearth's **Family Status** feature is strictly **read-only** and **end-to-end encrypted (`AES-256-GCM`)**.
 
-It works with two transports out of the box:
+It uses a stateless zero-knowledge HTTPS relay:
 
-1. **Zero-Knowledge HTTPS Relay** (default `https://hearth-relay.tirion.tools`, or any self-hosted URL passed via `--relay`).
-2. **Encrypted Shared Folder** (`--folder`, e.g. iCloud Drive, OneDrive, Dropbox, Syncthing, or a home NAS) with zero servers required.
+- **Default relay:** `https://hearth-relay.tirion.tools` (works out of the box with zero setup for anyone who cannot or does not want to self-host).
+- **Self-hosted relay:** Pass `--relay https://your-relay.example` to point at your own Cloudflare Worker or HTTPS server.
+- Arbitrary local/SMB/shared folder paths are intentionally unsupported to avoid UNC-path, symlink, and synced-folder attack vectors.
 
 ## Quick Start
 
 On a parent's or family member's computer:
 
 ```bash
-# Option A: Using an HTTPS zero-knowledge relay
+# Uses https://hearth-relay.tirion.tools by default:
 hearth-desktop family init-share --name "Mom's PC" --helper "Arun"
 
-# Option B: Using a synced shared folder (zero servers)
-hearth-desktop family init-share --name "Mom's PC" --helper "Arun" --folder ~/iCloud/HearthFamily
+# Or use your own self-hosted HTTPS relay:
+hearth-desktop family init-share --name "Mom's PC" --helper "Arun" --relay https://relay.example.com
 ```
 
 Copy the printed `hearth-family-v1:...` pairing code to the family helper's computer:
@@ -30,9 +31,7 @@ Or simply open `hearth-desktop` to see the calm **Family Status** section alongs
 
 ## Deploying the Tirion Relay or Self-Hosting
 
-The default relay (`https://hearth-relay.tirion.tools`) is used automatically whenever you run `hearth-desktop family init-share` without `--relay` or `--folder`, so users who cannot or do not want to self-host get zero-knowledge Family Status out of the box.
-
-The exact production Cloudflare Worker code lives in `relay/worker.js` and `relay/wrangler.jsonc`. Anyone can deploy it to Cloudflare Workers in two commands:
+The exact production Cloudflare Worker code lives in `relay/worker.js` and `relay/wrangler.jsonc`. Deploy to Cloudflare Workers in two commands:
 
 ```bash
 cd relay

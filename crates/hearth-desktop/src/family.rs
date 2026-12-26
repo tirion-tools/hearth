@@ -16,8 +16,9 @@
 //!   fresh 96-bit OS CSPRNG nonce per publish, and AAD binding `(mailbox_id, device_id, schema)`.
 //! - Monotonic sequence number (`seq`) checked by the helper against replay/rollback attacks.
 //! - Config stored under HMAC-SHA256 tamper lock (`hearth-selfdefense::integrity`).
-//! - Supports both a stateless HTTPS zero-knowledge relay (`https://hearth-relay.tirion.tools`
-//!   or any self-hosted URL) AND a synced shared folder (iCloud Drive, OneDrive, Syncthing, NAS).
+//! - Uses a stateless HTTPS zero-knowledge relay (`https://hearth-relay.tirion.tools` by default,
+//!   or any self-hosted HTTPS relay URL) — deliberately avoiding arbitrary filesystem/shared-folder
+//!   paths to eliminate UNC/SMB/symlink attack surface.
 
 use std::fs;
 use std::io::Read;
@@ -44,10 +45,9 @@ pub const DEFAULT_OFFLINE_AFTER_HOURS: u64 = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FamilyTransport {
-    /// Stateless zero-knowledge HTTPS relay (Tirion-hosted or self-hosted).
+    /// Stateless zero-knowledge HTTPS relay (default: `https://hearth-relay.tirion.tools`,
+    /// or any self-hosted HTTPS relay URL).
     Relay { base_url: String },
-    /// Local or cloud-synced shared folder (iCloud Drive, OneDrive, Dropbox, Syncthing, NAS).
-    SharedFolder { dir_path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,9 +233,8 @@ pub fn generate_share_credentials(
     helper_name: &str,
     transport: FamilyTransport,
 ) -> Result<FamilyShareConfig, String> {
-    if let FamilyTransport::Relay { ref base_url } = transport {
-        let _ = validate_relay_url(base_url)?;
-    }
+    let FamilyTransport::Relay { ref base_url } = transport;
+    let _ = validate_relay_url(base_url)?;
     let clean_name = device_name.trim();
     if clean_name.is_empty() || clean_name.len() > 64 {
         return Err("device name must be 1 to 64 characters".to_string());
@@ -294,9 +293,8 @@ pub fn decode_pairing_code(code: &str) -> Result<FamilyPairingPayload, String> {
         return Err(format!("unsupported pairing code version {}", payload.v));
     }
     let _ = decode_circle_key(&payload.circle_key_b64)?;
-    if let FamilyTransport::Relay { ref base_url } = payload.transport {
-        let _ = validate_relay_url(base_url)?;
-    }
+    let FamilyTransport::Relay { ref base_url } = payload.transport;
+    let _ = validate_relay_url(base_url)?;
     if payload.device_id.is_empty() || payload.device_id.len() > 64 {
         return Err("invalid device_id in pairing code".to_string());
     }
@@ -518,7 +516,7 @@ pub fn build_beacon_from_snapshot(
     }
 }
 
-/// Push an encrypted beacon envelope to the configured zero-knowledge transport.
+/// Push an encrypted beacon envelope to the configured zero-knowledge HTTPS relay.
 pub fn push_envelope(
     transport: &FamilyTransport,
     env: &EncryptedBeaconEnvelope,
@@ -527,111 +525,62 @@ pub fn push_envelope(
     if body.len() > MAX_BEACON_CIPHERTEXT_BYTES {
         return Err("serialized beacon exceeds maximum allowed size".to_string());
     }
-    match transport {
-        FamilyTransport::SharedFolder { dir_path } => {
-            let dir = Path::new(dir_path);
-            fs::create_dir_all(dir)
-                .map_err(|e| format!("create shared folder {}: {e}", dir.display()))?;
-            let target = dir.join(format!("hearth-family-{}.enc", env.mailbox_id));
-            if let Ok(meta) = fs::symlink_metadata(&target) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing to write beacon through symlink {}",
-                        target.display()
-                    ));
-                }
-            }
-            let tmp = dir.join(format!(
-                ".hearth-family-{}.{}.tmp",
-                env.mailbox_id,
-                std::process::id()
-            ));
-            fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            fs::rename(&tmp, &target).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("rename to {}: {e}", target.display())
-            })?;
-            Ok(())
-        }
-        FamilyTransport::Relay { base_url } => {
-            let clean = validate_relay_url(base_url)?;
-            let url = format!("{clean}/v1/box/{}", env.mailbox_id);
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(5)))
-                .build()
-                .new_agent();
-            let resp = agent
-                .put(&url)
-                .header("Content-Type", "application/json")
-                .send(&body[..])
-                .map_err(|e| format!("relay PUT failed: {e}"))?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                return Err(format!("relay PUT returned HTTP {status}"));
-            }
-            Ok(())
-        }
+    let FamilyTransport::Relay { base_url } = transport;
+    let clean = validate_relay_url(base_url)?;
+    let url = format!("{clean}/v1/box/{}", env.mailbox_id);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    let resp = agent
+        .put(&url)
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .map_err(|e| format!("relay PUT failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("relay PUT returned HTTP {status}"));
     }
+    Ok(())
 }
 
-/// Fetch an encrypted beacon envelope from the configured zero-knowledge transport.
-/// Returns `Ok(None)` if the device has not published its first check-in yet (404 / file not found).
+/// Fetch an encrypted beacon envelope from the configured zero-knowledge HTTPS relay.
+/// Returns `Ok(None)` if the device has not published its first check-in yet (HTTP 404).
 pub fn fetch_envelope(
     transport: &FamilyTransport,
     mailbox_id: &str,
 ) -> Result<Option<EncryptedBeaconEnvelope>, String> {
-    match transport {
-        FamilyTransport::SharedFolder { dir_path } => {
-            let target = Path::new(dir_path).join(format!("hearth-family-{mailbox_id}.enc"));
-            let meta = match fs::symlink_metadata(&target) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("stat {}: {e}", target.display())),
-            };
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return Err(format!("refusing non-regular or symlink beacon {}", target.display()));
-            }
-            if meta.len() > MAX_BEACON_CIPHERTEXT_BYTES as u64 {
-                return Err("beacon file exceeds 16 KiB size cap".to_string());
-            }
-            let raw = fs::read(&target).map_err(|e| format!("read {}: {e}", target.display()))?;
-            let env: EncryptedBeaconEnvelope = serde_json::from_slice(&raw)
-                .map_err(|e| format!("corrupted beacon JSON: {e}"))?;
-            Ok(Some(env))
-        }
-        FamilyTransport::Relay { base_url } => {
-            let clean = validate_relay_url(base_url)?;
-            let url = format!("{clean}/v1/box/{mailbox_id}");
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(5)))
-                .http_status_as_error(false)
-                .build()
-                .new_agent();
-            let resp = agent
-                .get(&url)
-                .call()
-                .map_err(|e| format!("relay GET failed: {e}"))?;
-            let status = resp.status().as_u16();
-            if status == 404 {
-                return Ok(None);
-            }
-            if !(200..300).contains(&status) {
-                return Err(format!("relay GET returned HTTP {status}"));
-            }
-            let mut buf = Vec::new();
-            resp.into_body()
-                .into_reader()
-                .take((MAX_BEACON_CIPHERTEXT_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read relay response: {e}"))?;
-            if buf.len() > MAX_BEACON_CIPHERTEXT_BYTES {
-                return Err("relay beacon response exceeded 16 KiB size cap".to_string());
-            }
-            let env: EncryptedBeaconEnvelope = serde_json::from_slice(&buf)
-                .map_err(|e| format!("corrupted relay beacon JSON: {e}"))?;
-            Ok(Some(env))
-        }
+    let FamilyTransport::Relay { base_url } = transport;
+    let clean = validate_relay_url(base_url)?;
+    let url = format!("{clean}/v1/box/{mailbox_id}");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("relay GET failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(None);
     }
+    if !(200..300).contains(&status) {
+        return Err(format!("relay GET returned HTTP {status}"));
+    }
+    let mut buf = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_BEACON_CIPHERTEXT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read relay response: {e}"))?;
+    if buf.len() > MAX_BEACON_CIPHERTEXT_BYTES {
+        return Err("relay beacon response exceeded 16 KiB size cap".to_string());
+    }
+    let env: EncryptedBeaconEnvelope = serde_json::from_slice(&buf)
+        .map_err(|e| format!("corrupted relay beacon JSON: {e}"))?;
+    Ok(Some(env))
 }
 
 /// Evaluate a watched family member into a calm `FamilyMemberView` (handles offline staleness,
@@ -814,7 +763,6 @@ pub fn save_family_config(
 pub fn transport_label(t: &FamilyTransport) -> String {
     match t {
         FamilyTransport::Relay { base_url } => format!("Encrypted relay ({base_url})"),
-        FamilyTransport::SharedFolder { dir_path } => format!("Encrypted shared folder ({dir_path})"),
     }
 }
 
@@ -843,42 +791,24 @@ mod tests {
     }
 
     #[test]
-    fn e2ee_beacon_roundtrip_anti_replay_offline_and_shared_folder() {
-        let dir = std::env::temp_dir().join(format!("hearth-family-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let transport = FamilyTransport::SharedFolder {
-            dir_path: dir.display().to_string(),
+    fn e2ee_pairing_code_crypto_anti_replay_and_url_validation() {
+        let transport = FamilyTransport::Relay {
+            base_url: DEFAULT_FAMILY_RELAY_URL.to_string(),
         };
-        let mut share =
+        let share =
             generate_share_credentials("Mom's Windows PC", "Arun", transport.clone()).unwrap();
         let code = encode_pairing_code(&share).unwrap();
         let decoded = decode_pairing_code(&code).unwrap();
         assert_eq!(decoded.device_name, "Mom's Windows PC");
+        assert_eq!(decoded.transport, transport);
 
-        let mut watcher = WatchedFamilyMember {
-            device_id: decoded.device_id,
-            device_name: decoded.device_name,
-            circle_key_b64: decoded.circle_key_b64,
-            transport: decoded.transport,
-            offline_after_hours: 24,
-            last_seen_seq: 0,
-        };
-
-        // Before first check-in -> Waiting
-        let v0 = evaluate_member_view(&mut watcher, 1_700_000_000);
-        assert_eq!(v0.status_label, "Waiting");
-        assert!(v0.offline);
-
-        // Publish seq=1 encrypted beacon
         let beacon_v1 = FamilyStatusBeacon {
             schema_version: FAMILY_SCHEMA_VERSION,
             device_id: share.device_id.clone(),
             device_name: share.device_name.clone(),
             os_family: "windows".to_string(),
             hearth_version: "0.3.0".to_string(),
-            seq: share.next_seq,
+            seq: 1,
             published_unix_secs: 1_700_000_000,
             overall_color: PillarColor::Red,
             overall_headline: "Blocked AnyDesk remote-control scam".to_string(),
@@ -894,55 +824,23 @@ mod tests {
             }],
         };
         let env1 = encrypt_beacon(&beacon_v1, &share.circle_key_b64).unwrap();
-        push_envelope(&share.transport, &env1).unwrap();
+        let env1_json = serde_json::to_string(&env1).unwrap();
+        assert!(!env1_json.contains("AnyDesk"));
+        assert!(!env1_json.contains("Mom"));
 
-        // Check ciphertext on disk contains zero plaintext leakage
-        let enc_file = dir.join(format!("hearth-family-{}.enc", env1.mailbox_id));
-        let on_disk = fs::read_to_string(&enc_file).unwrap();
-        assert!(!on_disk.contains("AnyDesk"));
-        assert!(!on_disk.contains("Mom"));
-
-        // Helper decrypts fresh beacon (10 minutes later) -> Online + Red alert
-        let v1 = evaluate_member_view(&mut watcher, 1_700_000_600);
-        assert_eq!(v1.status_color, PillarColor::Red);
-        assert!(!v1.offline);
-        assert!(v1.guardian_locked);
-        assert_eq!(v1.alerts.len(), 1);
-        assert_eq!(watcher.last_seen_seq, 1);
-
-        // 48 hours later without a new check-in -> Offline flagged!
-        let v_stale = evaluate_member_view(&mut watcher, 1_700_000_000 + 48 * 3600);
-        assert!(v_stale.offline);
-        assert_eq!(v_stale.status_label, "Offline");
-
-        // Publish seq=2 (all green), then attempt replay of older env1 -> REJECTED!
-        share.next_seq = 2;
-        let mut beacon_v2 = beacon_v1.clone();
-        beacon_v2.seq = 2;
-        beacon_v2.overall_color = PillarColor::Green;
-        beacon_v2.overall_headline = "You're protected".to_string();
-        beacon_v2.alerts.clear();
-        let env2 = encrypt_beacon(&beacon_v2, &share.circle_key_b64).unwrap();
-        push_envelope(&share.transport, &env2).unwrap();
-        let v2 = evaluate_member_view(&mut watcher, 1_700_000_900);
-        assert_eq!(v2.status_color, PillarColor::Green);
-        assert_eq!(watcher.last_seen_seq, 2);
-
-        // Attacker replays env1 -> caught by monotonic seq check!
-        push_envelope(&share.transport, &env1).unwrap();
-        let v_replay = evaluate_member_view(&mut watcher, 1_700_001_000);
-        assert_eq!(v_replay.status_color, PillarColor::Red);
-        assert_eq!(v_replay.status_label, "Tamper warning");
+        // Decrypt with seq=0 succeeds; replay against min_seq=2 is rejected!
+        let dec1 = decrypt_beacon(&env1, &share.circle_key_b64, &share.device_id, 0).unwrap();
+        assert_eq!(dec1.overall_color, PillarColor::Red);
+        assert!(decrypt_beacon(&env1, &share.circle_key_b64, &share.device_id, 2).is_err());
 
         // Wrong key cannot decrypt
         let other = generate_share_credentials("Other", "Other", transport).unwrap();
-        assert!(decrypt_beacon(&env2, &other.circle_key_b64, &share.device_id, 0).is_err());
+        assert!(decrypt_beacon(&env1, &other.circle_key_b64, &share.device_id, 0).is_err());
 
-        // Insecure http:// non-loopback relay URL refused
+        // Insecure http:// non-loopback relay URL and embedded credentials refused
         assert!(validate_relay_url("http://evil-relay.example").is_err());
+        assert!(validate_relay_url("https://user:pass@hearth-relay.tirion.tools").is_err());
         assert!(validate_relay_url("https://hearth-relay.tirion.tools").is_ok());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -959,8 +857,8 @@ mod tests {
         let wire_bg = Arc::clone(&wire_capture);
 
         let srv = std::thread::spawn(move || {
-            // Serve 3 requests: GET (404), PUT (200), GET (200)
-            for _ in 0..3 {
+            // Serve 4 requests: GET (404), PUT (200), GET (200 fresh), GET (200 stale check)
+            for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -1066,7 +964,12 @@ mod tests {
         assert!(!v1.offline);
         assert!(v1.guardian_locked);
 
-        // 4. Bit-flip tampering on ciphertext fails AES-256-GCM authentication immediately
+        // 4. 48 hours later without a fresh check-in -> Offline detected!
+        let v_stale = evaluate_member_view(&mut watcher, 1_700_000_000 + 48 * 3600);
+        assert!(v_stale.offline);
+        assert_eq!(v_stale.status_label, "Offline");
+
+        // 5. Bit-flip tampering on ciphertext fails AES-256-GCM authentication immediately
         let mut tampered = env.clone();
         tampered.ciphertext_b64 = format!("A{}", &tampered.ciphertext_b64[1..]);
         assert!(decrypt_beacon(&tampered, &share.circle_key_b64, &share.device_id, 0).is_err());

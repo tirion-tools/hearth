@@ -60,11 +60,8 @@ enum FamilyCommand {
         #[arg(long)]
         helper: String,
         /// Zero-knowledge HTTPS relay URL (default: https://hearth-relay.tirion.tools).
-        #[arg(long, conflicts_with = "folder")]
+        #[arg(long)]
         relay: Option<String>,
-        /// Synced shared folder path (iCloud Drive, OneDrive, Syncthing, NAS) instead of a relay.
-        #[arg(long, conflicts_with = "relay")]
-        folder: Option<PathBuf>,
     },
     /// Encrypt and publish this computer's current read-only status beacon now.
     Publish {
@@ -130,17 +127,10 @@ fn handle_family_cmd(action: FamilyCommand) -> Result<(), String> {
             name,
             helper,
             relay,
-            folder,
         } => {
-            let transport = if let Some(dir) = folder {
-                FamilyTransport::SharedFolder {
-                    dir_path: dir.display().to_string(),
-                }
-            } else {
-                let url = relay.unwrap_or_else(|| DEFAULT_FAMILY_RELAY_URL.to_string());
-                FamilyTransport::Relay {
-                    base_url: family::validate_relay_url(&url)?,
-                }
+            let url = relay.unwrap_or_else(|| DEFAULT_FAMILY_RELAY_URL.to_string());
+            let transport = FamilyTransport::Relay {
+                base_url: family::validate_relay_url(&url)?,
             };
             let share = family::generate_share_credentials(&name, &helper, transport)?;
             let code = family::encode_pairing_code(&share)?;
