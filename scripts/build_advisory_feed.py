@@ -29,57 +29,46 @@ from typing import Any
 USER_AGENT = "hearth-advisory-builder/0.2 (+https://github.com/tirion-tools/hearth)"
 HTTP_TIMEOUT_SECS = 20
 
-# Word-boundary consumer/SOHO hardware & software vendors for CISA KEV auto-compilation & triage.
-CONSUMER_KEV_VENDOR_REGEX = re.compile(
-    r"\b("
-    r"apple|google|mozilla|microsoft|brave|d-link|dlink|tp-link|tplink|netgear|asus|asustek|"
-    r"linksys|belkin|eero|zyxel|zbtlink|zhibotong|wiflyer|qnap|synology|western digital|"
-    r"hikvision|dahua|amcrest|foscam|reolink|ubiquiti|mikrotik|draytek|tenda|totolink|netis|"
-    r"edimax|buffalo|arris|hitron|motorola|sagemcom|technicolor|samsung|lg|sony|roku|sonos|"
-    r"philips|hp|hewlett-packard|epson|canon|brother|ring|arlo|eufy|wyze|vtech|bosch|"
-    r"whirlpool|ecobee|tuya|netatmo|lutron|shelly|dropbear|openssh|openwrt|7-zip|videolan|"
-    r"zoom|plex|trendnet"
-    r")\b",
-    re.IGNORECASE,
-)
+# Router/gateway vendor keywords where replacing stock firmware with OpenWrt resolves stock CVEs.
+ROUTER_VENDOR_KEYS = {
+    "d-link", "tp-link", "netgear", "asus", "linksys", "tenda", "zyxel",
+    "draytek", "mikrotik", "ubiquiti", "netis", "belkin", "arris", "hitron",
+    "sagemcom", "technicolor", "buffalo", "totolink", "edimax", "zbtlink",
+}
 
-# Enterprise-only vendors / product lines excluded from consumer home device advisories & triage.
-ENTERPRISE_EXCLUDE_REGEX = re.compile(
-    r"\b("
-    r"hewlett packard enterprise|hpe|juniper|oneview|openview|procurve|vigorconnect|"
-    r"multiple firewalls|atp|usg|nxc2500|nxc5500|thinkphp|spring|exchange server|"
-    r"sharepoint|active directory|windows server|sql server|biztalk|azure|dynamics|"
-    r"vcenter|esxi|citrix|fortigate|palo alto|pan-os|cisco ios xe|ivanti|solarwinds"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# Consumer/SOHO hardware vendor normalization -> (regex, vendor_contains, display_vendor, is_router)
-CONSUMER_HW_VENDORS: list[tuple[re.Pattern[str], str, str, bool]] = [
-    (re.compile(r"\bd-?link\b", re.I), "d-link", "D-Link", True),
-    (re.compile(r"\btp-?link\b", re.I), "tp-link", "TP-Link", True),
-    (re.compile(r"\bnetgear\b", re.I), "netgear", "NETGEAR", True),
-    (re.compile(r"\basus\b", re.I), "asus", "ASUS", True),
-    (re.compile(r"\blinksys\b", re.I), "linksys", "Linksys", True),
-    (re.compile(r"\btenda\b", re.I), "tenda", "Tenda", True),
-    (re.compile(r"\bzyxel\b", re.I), "zyxel", "Zyxel", True),
-    (re.compile(r"\bdraytek\b", re.I), "draytek", "DrayTek", True),
-    (re.compile(r"\bmikrotik\b", re.I), "mikrotik", "MikroTik", True),
-    (re.compile(r"\bubiquiti\b", re.I), "ubiquiti", "Ubiquiti", True),
-    (re.compile(r"\bnetis\b", re.I), "netis", "Netis", True),
-    (re.compile(r"\bqnap\b", re.I), "qnap", "QNAP", False),
-    (re.compile(r"\bsynology\b", re.I), "synology", "Synology", False),
-    (re.compile(r"\bhikvision\b", re.I), "hikvision", "Hikvision", False),
-    (re.compile(r"\bdahua\b", re.I), "dahua", "Dahua", False),
-    (re.compile(r"\breolink\b", re.I), "reolink", "Reolink", False),
-    (re.compile(r"\bamcrest\b", re.I), "amcrest", "Amcrest", False),
-    (re.compile(r"\bedimax\b", re.I), "edimax", "Edimax", False),
-    (re.compile(r"\blg\b", re.I), "lg", "LG", False),
-    (re.compile(r"\bplex\b", re.I), "plex", "Plex", False),
+# Normalize vendor names where CISA KEV uses slightly different spellings.
+VENDOR_NORMALIZATION: list[tuple[re.Pattern[str], str, str]] = [
+    (re.compile(r"\bd-?link\b", re.I), "d-link", "D-Link"),
+    (re.compile(r"\btp-?link\b", re.I), "tp-link", "TP-Link"),
+    (re.compile(r"\bnetgear\b", re.I), "netgear", "NETGEAR"),
+    (re.compile(r"\basus(tek)?\b", re.I), "asus", "ASUS"),
+    (re.compile(r"\blinksys\b", re.I), "linksys", "Linksys"),
+    (re.compile(r"\btenda\b", re.I), "tenda", "Tenda"),
+    (re.compile(r"\bzyxel\b", re.I), "zyxel", "Zyxel"),
+    (re.compile(r"\bdraytek\b", re.I), "draytek", "DrayTek"),
+    (re.compile(r"\bmikrotik\b", re.I), "mikrotik", "MikroTik"),
+    (re.compile(r"\bubiquiti\b", re.I), "ubiquiti", "Ubiquiti"),
+    (re.compile(r"\bnetis\b", re.I), "netis", "Netis"),
+    (re.compile(r"\bqnap\b", re.I), "qnap", "QNAP"),
+    (re.compile(r"\bsynology\b", re.I), "synology", "Synology"),
+    (re.compile(r"\bhikvision\b", re.I), "hikvision", "Hikvision"),
+    (re.compile(r"\bdahua\b", re.I), "dahua", "Dahua"),
+    (re.compile(r"\breolink\b", re.I), "reolink", "Reolink"),
+    (re.compile(r"\bamcrest\b", re.I), "amcrest", "Amcrest"),
+    (re.compile(r"\bedimax\b", re.I), "edimax", "Edimax"),
+    (re.compile(r"\bhewlett packard|\bhp\b", re.I), "hp", "HP / HPE"),
+    (re.compile(r"\bpalo alto\b", re.I), "palo alto", "Palo Alto Networks"),
+    (re.compile(r"\bfortinet\b", re.I), "fortinet", "Fortinet"),
+    (re.compile(r"\bcisco\b", re.I), "cisco", "Cisco"),
+    (re.compile(r"\bjuniper\b", re.I), "juniper", "Juniper"),
+    (re.compile(r"\bvmware\b", re.I), "vmware", "VMware"),
+    (re.compile(r"\bsonicwall\b", re.I), "sonicwall", "SonicWall"),
+    (re.compile(r"\bivanti\b", re.I), "ivanti", "Ivanti"),
+    (re.compile(r"\bcitrix\b", re.I), "citrix", "Citrix"),
+    (re.compile(r"\bf5\b", re.I), "f5", "F5"),
 ]
 
-# Extract concrete consumer hardware model/platform tokens so we never emit noisy
-# vendor-wide blanket alerts on brand-new patched hardware.
+# Extract concrete hardware model tokens when listed inside a KEV product string.
 SPECIFIC_MODEL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(DIR-\d+[A-Z0-9]*)\b", re.I),
     re.compile(r"\b(DSL-\d+[A-Z0-9]*)\b", re.I),
@@ -101,11 +90,11 @@ SPECIFIC_MODEL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(P\d{3}[A-Z0-9-]+)\b", re.I),
     re.compile(r"\b(GS\d{4}[A-Z0-9]*)\b", re.I),
     re.compile(r"\b(N1A1)\b", re.I),
+    re.compile(r"\b(NXC\d{4})\b", re.I),
     re.compile(r"\b(VioStor|Photo Station|QTS|DiskStation|RouterOS|UniFi OS|AirOS|Vigor)\b", re.I),
 ]
 
-# Vendor/product keyword fallbacks for well-known single-purpose home servers/cameras/NAS
-# where CISA KEV lists a generic product like "IP Camera Firmware" or "Media Server".
+# Vendor/product fallbacks for single-purpose cameras/NAS/media servers.
 PRODUCT_FALLBACK_MODELS: list[tuple[str, str, str]] = [
     ("plex", "media server", "plex"),
     ("hikvision", "camera", "hikvision"),
@@ -116,8 +105,24 @@ PRODUCT_FALLBACK_MODELS: list[tuple[str, str, str]] = [
     ("qnap", "network attached storage", "qts"),
 ]
 
-# OS / browser vendors already tracked automatically via live shipping-floor collectors
-# (no need to open redundant GitHub triage issues for routine Chrome/iOS/Windows KEVs).
+# Vague product placeholders in CISA KEV that would cause blanket false positives if matched literally.
+VAGUE_PRODUCTS = {
+    "multiple products",
+    "multiple devices",
+    "multiple routers",
+    "multiple firewalls",
+    "multiple servers",
+    "multiple switches",
+    "multiple ip cameras",
+    "routers",
+    "devices",
+    "firmware",
+    "sdk",
+}
+
+# OS / browser vendors already tracked with exact live shipping-floor collectors
+# (skipped from raw KEV DeviceModel compilation so Windows/macOS/iOS/Chrome/Firefox
+# stay version-accurate instead of firing blanket model alerts).
 AUTO_FLOOR_OS_BROWSER_VENDORS = {"apple", "google", "mozilla", "microsoft"}
 
 
@@ -380,6 +385,14 @@ def fetch_cisa_kev_catalog() -> list[dict[str, Any]]:
     return valid
 
 
+def _normalize_vendor(vendor: str) -> tuple[str, str]:
+    for pat, v_key, v_disp in VENDOR_NORMALIZATION:
+        if pat.search(vendor):
+            return v_key, v_disp
+    clean = re.sub(r"\s+", " ", vendor).strip()
+    return clean.lower(), clean
+
+
 def _extract_models(vendor_key: str, product: str) -> list[str]:
     models: list[str] = []
     for pat in SPECIFIC_MODEL_PATTERNS:
@@ -387,22 +400,30 @@ def _extract_models(vendor_key: str, product: str) -> list[str]:
             tok = re.sub(r"\s+", " ", m.strip())
             if tok and tok.lower() not in {x.lower() for x in models}:
                 models.append(tok)
-    if not models:
-        prod_low = product.lower()
-        for vk, needle, model_tok in PRODUCT_FALLBACK_MODELS:
-            if vendor_key == vk and needle in prod_low:
-                models.append(model_tok)
-                break
-    return models
+    if models:
+        return models
+
+    prod_low = product.strip().lower()
+    for vk, needle, model_tok in PRODUCT_FALLBACK_MODELS:
+        if vendor_key == vk and needle in prod_low:
+            return [model_tok]
+
+    # For all other KEV products (enterprise, homelab, SOHO appliances, self-hosted servers),
+    # use the concrete product name itself unless it is a vague placeholder like "Multiple Products".
+    clean_prod = re.sub(r"\s+", " ", product).strip()
+    if len(clean_prod) >= 3 and clean_prod.lower() not in VAGUE_PRODUCTS:
+        return [clean_prod]
+    return []
 
 
-def compile_consumer_hardware_kev_db(
+def compile_full_kev_db(
     vulns: list[dict[str, Any]],
     existing_cves: set[str],
 ) -> tuple[list[dict[str, Any]], set[str]]:
-    """Auto-compile the full CISA KEV consumer/SOHO hardware database into `DeviceModel`
-    advisories, deduplicated and grouped by `(vendor, model)` so Hearth catches real-world
-    vulnerable routers, NAS boxes, IP cameras, and home media servers out of the box."""
+    """Auto-compile the ENTIRE CISA KEV catalog (consumer, SOHO, homelab, and enterprise
+    devices/services — no enterprise exclusions!) into deduplicated `(vendor, product/model)`
+    advisories inside `hearth-advisories-v1.json`. Only skips generic OS/browser rows already
+    covered with exact live shipping-floor version matchers and vague 'Multiple Products' stubs."""
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     covered_cves: set[str] = set()
 
@@ -412,28 +433,20 @@ def compile_consumer_hardware_kev_db(
         product = str(v.get("product", "")).strip()
         desc = str(v.get("shortDescription", "")).strip()
         action = str(v.get("requiredAction", "")).strip()
-        if not cve or cve in existing_cves:
-            continue
-        hay = f"{vendor} {product} {desc}"
-        if ENTERPRISE_EXCLUDE_REGEX.search(hay):
+        if not cve or not vendor or cve in existing_cves:
             continue
 
-        matched_vendor: tuple[str, str, bool] | None = None
-        for pat, v_key, v_disp, is_router in CONSUMER_HW_VENDORS:
-            if pat.search(vendor):
-                matched_vendor = (v_key, v_disp, is_router)
-                break
-        if matched_vendor is None:
+        v_key, v_disp = _normalize_vendor(vendor)
+        if v_key in AUTO_FLOOR_OS_BROWSER_VENDORS:
+            # Handled accurately via live shipping-floor version matchers (`OsVersion`/`AppVersion`).
             continue
 
-        v_key, v_disp, is_router = matched_vendor
         models = _extract_models(v_key, product)
         if not models:
-            # Skip generic "Multiple Routers" / "Multiple Devices" entries without concrete models
-            # so brand-new patched hardware never suffers blanket false positives.
             continue
 
         covered_cves.add(cve)
+        is_router = v_key in ROUTER_VENDOR_KEYS
         for model in models:
             key = (v_key, model.lower())
             rec = grouped.get(key)
@@ -460,17 +473,18 @@ def compile_consumer_hardware_kev_db(
             if len(cves) > 1
             else ""
         )
-        slug = re.sub(r"[^A-Z0-9]+", "-", f"{v_key}-{model_low}".upper()).strip("-")
+        slug = re.sub(r"[^A-Z0-9]+", "-", f"{v_key}-{model_low}".upper()).strip("-")[:64]
         model_label = rec["model_disp"]
         v_disp = rec["vendor_disp"]
         display_name = (
             f"{v_disp} {model_label}"
             if model_label.lower() != v_key.lower()
-            else f"{v_disp} device"
+            and not model_label.lower().startswith(v_disp.lower())
+            else model_label if model_label.lower() != v_key.lower() else f"{v_disp} device"
         )
         steps = [
-            f"Sign into your {display_name} settings page and check for the latest security firmware update.",
-            "Turn off remote internet management, UPnP, and Telnet/SSH if enabled.",
+            f"Sign into your {display_name} settings page and install the latest security update.",
+            "Turn off remote internet management, UPnP, and Telnet/SSH if not needed.",
         ]
         if rec["is_router"]:
             unpatchable = (
@@ -479,8 +493,8 @@ def compile_consumer_hardware_kev_db(
             )
         else:
             unpatchable = (
-                "If this device no longer receives firmware updates, block it from direct internet "
-                "access (disable UPnP/port forwarding) or move it to an isolated Guest Wi-Fi network."
+                "If this device or service no longer receives updates, block it from direct internet "
+                "access or isolate it on a separate network segment."
             )
         advisories.append(
             {
@@ -515,37 +529,34 @@ def collect_cisa_kev_consumer_triage(
     existing_cves: set[str],
     lookback_days: int = 14,
 ) -> list[dict[str, Any]]:
-    """Return ONLY brand-new consumer-watchlist CISA KEV additions from the last `lookback_days`
-    that are not yet covered by `curated.json` or the auto-compiled hardware KEV DB."""
+    """Return ONLY brand-new CISA KEV additions from the last `lookback_days` that could not
+    be auto-compiled into `hearth-advisories-v1.json` (e.g. vague 'Multiple Products' entries)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-    recent_consumer: list[dict[str, Any]] = []
+    recent: list[dict[str, Any]] = []
     for v in vulns:
         date_added = str(v.get("dateAdded", "")).strip()
         if not date_added or date_added < cutoff:
-            break  # Catalog is sorted newest-first
+            break
         cve = str(v.get("cveID", "")).strip()
         vendor = str(v.get("vendorProject", "")).strip()
         product = str(v.get("product", "")).strip()
         desc = str(v.get("shortDescription", "")).strip()
-        hay = f"{vendor} {product} {desc}"
         if not cve or cve in existing_cves:
             continue
-        if ENTERPRISE_EXCLUDE_REGEX.search(hay):
+        v_key, _ = _normalize_vendor(vendor)
+        if v_key in AUTO_FLOOR_OS_BROWSER_VENDORS:
             continue
-        if vendor.lower() in AUTO_FLOOR_OS_BROWSER_VENDORS:
-            continue
-        if CONSUMER_KEV_VENDOR_REGEX.search(vendor):
-            recent_consumer.append(
-                {
-                    "cve": cve,
-                    "vendor": vendor,
-                    "product": product,
-                    "date_added": date_added,
-                    "short_description": desc,
-                    "required_action": v.get("requiredAction", ""),
-                }
-            )
-    return recent_consumer
+        recent.append(
+            {
+                "cve": cve,
+                "vendor": vendor,
+                "product": product,
+                "date_added": date_added,
+                "short_description": desc,
+                "required_action": v.get("requiredAction", ""),
+            }
+        )
+    return recent
 
 
 def main() -> int:
@@ -587,12 +598,12 @@ def main() -> int:
         advisories.extend(collect_edge_advisory())
         advisories.extend(collect_brave_advisory())
         kev_catalog = fetch_cisa_kev_catalog()
-        hw_kev_advisories, covered_hw_cves = compile_consumer_hardware_kev_db(
+        kev_advisories, covered_kev_cves = compile_full_kev_db(
             kev_catalog, existing_cves
         )
-        advisories.extend(hw_kev_advisories)
+        advisories.extend(kev_advisories)
         triage_items = collect_cisa_kev_consumer_triage(
-            kev_catalog, existing_cves | covered_hw_cves
+            kev_catalog, existing_cves | covered_kev_cves
         )
 
     feed = {
