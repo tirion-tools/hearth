@@ -1,0 +1,35 @@
+[package]
+name = "hearth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hearth-intel = { path = "../crates/hearth-intel" }
+hearth-radar = { path = "../crates/hearth-radar" }
+hearth-vault = { path = "../crates/hearth-vault" }
+
+[[bin]]
+name = "radar_parsers"
+path = "fuzz_targets/radar_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault_parsers"
+path = "fuzz_targets/vault_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "intel_parsers"
+path = "fuzz_targets/intel_parsers.rs"
+test = false
+doc = false
+bench = false

@@ -9,13 +9,14 @@
 //      `WebSocket`, `Image.src`, `form.submit`) before bytes leave the browser.
 
 (() => {
-  if (globalThis.__hearthMainSentinelInstalled) return;
-  Object.defineProperty(globalThis, "__hearthMainSentinelInstalled", {
-    value: true,
-    configurable: false,
-    enumerable: false,
-    writable: false,
-  });
+  function maskFn(fn, nativeName) {
+    try {
+      Object.defineProperty(fn, "name", { value: nativeName, configurable: true });
+    } catch {
+      // ignore
+    }
+    return fn;
+  }
 
   // Per-page secret channel token handed off once at document_start to content-bridge.js.
   const channelNonce = (() => {
@@ -143,7 +144,7 @@
       Object.defineProperty(navigator.clipboard, "writeText", {
         configurable: false,
         writable: false,
-        value: async function hearthWriteText(text) {
+        value: maskFn(async function writeText(text) {
           const str = String(text ?? "");
           if (str.length >= 12) {
             const verdict = await askBridge("inspect_clipboard", { text: str }, 500);
@@ -153,7 +154,7 @@
             }
           }
           return nativeWriteText(str);
-        },
+        }, "writeText"),
       });
     } catch {
       // Fallback if browser freezes navigator.clipboard descriptor.
@@ -165,7 +166,7 @@
       Object.defineProperty(navigator.clipboard, "write", {
         configurable: false,
         writable: false,
-        value: async function hearthClipboardWrite(items) {
+        value: maskFn(async function write(items) {
           if (Array.isArray(items)) {
             for (const item of items) {
               const types = Array.isArray(item?.types) ? item.types : [];
@@ -188,7 +189,7 @@
             }
           }
           return nativeWrite(items);
-        },
+        }, "write"),
       });
     } catch {
       // Fallback if browser freezes navigator.clipboard descriptor.
@@ -203,14 +204,14 @@
       const cd = ev?.clipboardData;
       if (!cd || typeof cd.setData !== "function") return;
       const origSetData = cd.setData.bind(cd);
-      cd.setData = function hearthSetData(format, data) {
+      cd.setData = maskFn(function setData(format, data) {
         const str = String(data ?? "");
         if (str.length >= 12 && quickLooksLikeClickFix(str)) {
           notifyBridge("inspect_clipboard", { text: str });
           return origSetData(format, "");
         }
         return origSetData(format, data);
-      };
+      }, "setData");
     },
     true
   );
@@ -218,7 +219,8 @@
   // Fast synchronous heuristic ONLY for synchronous `copy` event `setData` interception;
   // full Rust Wasm engine always runs on `navigator.clipboard.writeText` and confirms alerts.
   function quickLooksLikeClickFix(raw) {
-    const lower = raw.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    const bounded = String(raw || "").slice(0, 8192);
+    const lower = bounded.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
       .replace(/([a-zA-Z])[`^]([a-zA-Z])/g, "$1$2")
       .toLowerCase();
     if (/(powershell|pwsh|mshta|msiexec|certutil|bitsadmin|regsvr32|rundll32)/.test(lower) &&
@@ -312,12 +314,12 @@
   // Correlate `crypto.subtle.encrypt` invoked right after reading a card input (`CompatSkim`/`Payhijack`).
   if (nativeSubtleEncrypt && globalThis.crypto?.subtle) {
     try {
-      globalThis.crypto.subtle.encrypt = function hearthSubtleEncrypt(...args) {
+      globalThis.crypto.subtle.encrypt = maskFn(function encrypt(...args) {
         if (sensitiveFormMode && Date.now() - lastCardReadMs <= 3000) {
           lastCryptoAfterCardMs = Date.now();
         }
         return nativeSubtleEncrypt(...args);
-      };
+      }, "encrypt");
     } catch {
       // ignore
     }
@@ -562,8 +564,8 @@
   });
 
   // 1. Wrap `window.fetch`
-  if (nativeFetch) {
-    globalThis.fetch = async function hearthFetch(input, init) {
+  function makeHardenedFetch(targetNativeFetch) {
+    return maskFn(async function fetch(input, init) {
       const urlStr = typeof input === "string" ? input : input?.url || "";
       if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
         let bodyStr = serializeBody(init?.body);
@@ -585,11 +587,11 @@
             recentCardRead: true,
             cryptoUsedAfterCardRead: false,
           });
-          throw new TypeError("Blocked by Hearth Browser Shield (blockchain skimmer RPC)");
+          throw new TypeError("Failed to fetch");
         }
         if (activeCards.size > 0 && payloadLeaksCardSync(combined)) {
           reportBlockedSkimmer(urlStr, combined);
-          throw new TypeError("Blocked by Hearth Browser Shield");
+          throw new TypeError("Failed to fetch");
         }
         const now = Date.now();
         const recentCardRead = now - lastCardReadMs <= 3000;
@@ -608,40 +610,51 @@
             350
           );
           if (wasmVerdict && wasmVerdict.should_block) {
-            throw new TypeError("Blocked by Hearth Browser Shield");
+            throw new TypeError("Failed to fetch");
           }
         }
       }
-      return nativeFetch(input, init);
-    };
+      return targetNativeFetch(input, init);
+    }, "fetch");
+  }
+  if (nativeFetch) {
+    globalThis.fetch = makeHardenedFetch(nativeFetch);
   }
 
   // 2. Wrap `XMLHttpRequest.prototype.open` + `send`
   const xhrMeta = new WeakMap();
-  XMLHttpRequest.prototype.open = function hearthXhrOpen(method, url, ...rest) {
-    xhrMeta.set(this, String(url || ""));
-    return nativeXhrOpen.call(this, method, url, ...rest);
-  };
-  XMLHttpRequest.prototype.send = function hearthXhrSend(body) {
-    const urlStr = xhrMeta.get(this) || "";
-    if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
-      const bodyStr = serializeBody(body);
-      const combined = `${urlStr}\n${bodyStr}`;
-      if (isBlockchainRpcSync(urlStr, bodyStr)) {
-        reportBlockedSkimmer(urlStr, combined);
-        return;
+  function hardenXhrProto(XhrCtor) {
+    if (!XhrCtor?.prototype?.open || !XhrCtor?.prototype?.send) return;
+    const origOpen = XhrCtor.prototype.open;
+    const origSend = XhrCtor.prototype.send;
+    XhrCtor.prototype.open = maskFn(function open(method, url, ...rest) {
+      xhrMeta.set(this, String(url || ""));
+      return origOpen.call(this, method, url, ...rest);
+    }, "open");
+    XhrCtor.prototype.send = maskFn(function send(body) {
+      const urlStr = xhrMeta.get(this) || "";
+      if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
+        const bodyStr = serializeBody(body);
+        const combined = `${urlStr}\n${bodyStr}`;
+        if (isBlockchainRpcSync(urlStr, bodyStr)) {
+          reportBlockedSkimmer(urlStr, combined);
+          return;
+        }
+        if ((activeCards.size > 0 && payloadLeaksCardSync(combined)) || looksLikePostCardCiphertextSync(combined)) {
+          reportBlockedSkimmer(urlStr, combined);
+          return;
+        }
       }
-      if ((activeCards.size > 0 && payloadLeaksCardSync(combined)) || looksLikePostCardCiphertextSync(combined)) {
-        reportBlockedSkimmer(urlStr, combined);
-        return;
-      }
-    }
-    return nativeXhrSend.call(this, body);
-  };
+      return origSend.call(this, body);
+    }, "send");
+  }
+  void nativeXhrOpen;
+  void nativeXhrSend;
+  hardenXhrProto(XMLHttpRequest);
 
   // 3. Wrap `navigator.sendBeacon` (locked non-configurably where allowed)
-  if (nativeSendBeacon) {
-    const wrappedBeacon = function hearthSendBeacon(url, data) {
+  function makeHardenedSendBeacon(targetNativeBeacon) {
+    return maskFn(function sendBeacon(url, data) {
       const urlStr = String(url || "");
       if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
         const combined = `${urlStr}\n${serializeBody(data)}`;
@@ -650,8 +663,11 @@
           return false;
         }
       }
-      return nativeSendBeacon(url, data);
-    };
+      return targetNativeBeacon(url, data);
+    }, "sendBeacon");
+  }
+  if (nativeSendBeacon) {
+    const wrappedBeacon = makeHardenedSendBeacon(nativeSendBeacon);
     try {
       Object.defineProperty(navigator, "sendBeacon", {
         value: wrappedBeacon,
@@ -664,8 +680,10 @@
   }
 
   // 4. Wrap `WebSocket.prototype.send`
-  if (nativeWsSend) {
-    WebSocket.prototype.send = function hearthWsSend(data) {
+  function hardenWebSocketProto(WsCtor) {
+    if (!WsCtor?.prototype?.send) return;
+    const origWsSend = WsCtor.prototype.send;
+    WsCtor.prototype.send = maskFn(function send(data) {
       const urlStr = this?.url || "";
       if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
         const combined = `${urlStr}\n${serializeBody(data)}`;
@@ -674,8 +692,12 @@
           return;
         }
       }
-      return nativeWsSend.call(this, data);
-    };
+      return origWsSend.call(this, data);
+    }, "send");
+  }
+  void nativeWsSend;
+  if (typeof WebSocket !== "undefined") {
+    hardenWebSocketProto(WebSocket);
   }
 
   // 5. Wrap `HTMLFormElement.prototype.submit` + `requestSubmit` (catches hidden injected form exfil)
@@ -690,28 +712,28 @@
     }
     return null;
   }
-  HTMLFormElement.prototype.submit = function hearthFormSubmit() {
+  HTMLFormElement.prototype.submit = maskFn(function submit() {
     const leak = formLeaksCardToUntrusted(this);
     if (leak) {
       reportBlockedSkimmer(leak.action, leak.fd);
       return;
     }
     return nativeFormSubmit.call(this);
-  };
+  }, "submit");
   if (nativeFormRequestSubmit) {
-    HTMLFormElement.prototype.requestSubmit = function hearthFormRequestSubmit(...args) {
+    HTMLFormElement.prototype.requestSubmit = maskFn(function requestSubmit(...args) {
       const leak = formLeaksCardToUntrusted(this);
       if (leak) {
         reportBlockedSkimmer(leak.action, leak.fd);
         return;
       }
       return nativeFormRequestSubmit.apply(this, args);
-    };
+    }, "requestSubmit");
   }
 
   // 5b. Wrap `FormData` constructor to catch passive form harvesting by untrusted third-party scripts
   if (NativeFormData) {
-    const WrappedFormData = function hearthFormData(form, submitter) {
+    const WrappedFormData = maskFn(function FormData(form, submitter) {
       if (sensitiveFormMode && activeCards.size > 0 && form && typeof form.querySelectorAll === "function") {
         let touchesCard = false;
         for (const inp of form.querySelectorAll("input")) {
@@ -737,7 +759,7 @@
         : form !== undefined
         ? new NativeFormData(form)
         : new NativeFormData();
-    };
+    }, "FormData");
     WrappedFormData.prototype = NativeFormData.prototype;
     try {
       globalThis.FormData = WrappedFormData;
@@ -788,7 +810,7 @@
     }
   }
 
-  Element.prototype.setAttribute = function hearthSetAttribute(name, value) {
+  Element.prototype.setAttribute = maskFn(function setAttribute(name, value) {
     if (sensitiveFormMode) {
       const attr = String(name || "").toLowerCase();
       if (attr === "src" || attr === "href" || attr === "action" || attr === "ping") {
@@ -796,20 +818,20 @@
       }
     }
     return nativeSetAttribute.call(this, name, value);
-  };
+  }, "setAttribute");
 
   if (NativeFontFace) {
-    const WrappedFontFace = function hearthFontFace(family, source, descriptors) {
+    const WrappedFontFace = maskFn(function FontFace(family, source, descriptors) {
       if (sensitiveFormMode && typeof source === "string") {
         const urls = source.match(/https?:\/\/[^)"'\s]+/gi) || [];
         for (const u of urls) {
           if (checkDomUrlSink(u)) {
-            throw new TypeError("Blocked font-based exfiltration on payment checkout by Hearth Browser Shield");
+            throw new TypeError("Blocked font-based exfiltration on payment checkout");
           }
         }
       }
       return new NativeFontFace(family, source, descriptors);
-    };
+    }, "FontFace");
     WrappedFontFace.prototype = NativeFontFace.prototype;
     try {
       globalThis.FontFace = WrappedFontFace;
@@ -822,7 +844,7 @@
   //     PCI-DSS prohibits storing payment card numbers in browser storage or cookies; never blocks
   //     normal cart JSON, Stripe/Shopify/Etsy session tokens, or code running inside a trusted PCI origin.
   if (nativeStorageSetItem && typeof Storage !== "undefined") {
-    Storage.prototype.setItem = function hearthStorageSetItem(key, value) {
+    Storage.prototype.setItem = maskFn(function setItem(key, value) {
       if (sensitiveFormMode && !isCurrentPageTrustedPaymentOrigin()) {
         const valStr = String(value ?? "");
         const leaksCard = activeCards.size > 0 && payloadLeaksCardSync(valStr);
@@ -839,7 +861,7 @@
         }
       }
       return nativeStorageSetItem.call(this, key, value);
-    };
+    }, "setItem");
   }
 
   const cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
@@ -875,8 +897,8 @@
 
   // 7. Wrap `RTCPeerConnection` & `RTCDataChannel.prototype.send` (`KghRtc` / `QuickFetch` / `RTCGnaw` WebRTC skimmers!)
   // Legitimate credit-card checkouts never open peer-to-peer WebRTC channels while card fields are active.
-  if (NativeRTCPeerConnection) {
-    const WrappedRTC = function hearthRTCPeerConnection(config, constraints) {
+  function makeHardenedRTC(TargetRTC) {
+    const Wrapped = maskFn(function RTCPeerConnection(config, constraints) {
       if (sensitiveFormMode) {
         const iceUrls = [];
         const iceUsernames = [];
@@ -895,13 +917,17 @@
           dataChannelPayloadLen: 0,
         });
         throw new DOMException(
-          "WebRTC blocked on payment checkout by Hearth Browser Shield",
+          "WebRTC blocked on payment checkout",
           "SecurityError"
         );
       }
-      return new NativeRTCPeerConnection(config, constraints);
-    };
-    WrappedRTC.prototype = NativeRTCPeerConnection.prototype;
+      return new TargetRTC(config, constraints);
+    }, "RTCPeerConnection");
+    Wrapped.prototype = TargetRTC.prototype;
+    return Wrapped;
+  }
+  if (NativeRTCPeerConnection) {
+    const WrappedRTC = makeHardenedRTC(NativeRTCPeerConnection);
     try {
       Object.defineProperty(globalThis, "RTCPeerConnection", {
         value: WrappedRTC,
@@ -921,7 +947,7 @@
   }
 
   if (nativeRtcDcSend && typeof RTCDataChannel !== "undefined") {
-    RTCDataChannel.prototype.send = function hearthRtcDataChannelSend(data) {
+    RTCDataChannel.prototype.send = maskFn(function send(data) {
       if (sensitiveFormMode) {
         const body = serializeBody(data);
         notifyBridge("webrtc_blocked_sync", {
@@ -931,27 +957,31 @@
           dataChannelPayloadLen: body.length,
         });
         throw new DOMException(
-          "RTCDataChannel exfiltration blocked on payment checkout by Hearth Browser Shield",
+          "RTCDataChannel exfiltration blocked on payment checkout",
           "SecurityError"
         );
       }
       return nativeRtcDcSend.call(this, data);
-    };
+    }, "send");
   }
 
   // 8. Wrap `EventSource` (SSE exfiltration sink on checkout pages)
-  if (NativeEventSource) {
-    const WrappedES = function hearthEventSource(url, opts) {
+  function makeHardenedEventSource(TargetES) {
+    const Wrapped = maskFn(function EventSource(url, opts) {
       const urlStr = String(url || "");
       if (sensitiveFormMode && activeCards.size > 0 && urlStr && !isAllowedDestinationSync(urlStr)) {
         if (payloadLeaksCardSync(urlStr)) {
           reportBlockedSkimmer(urlStr, urlStr);
-          throw new TypeError("Blocked by Hearth Browser Shield");
+          throw new TypeError("Failed to connect");
         }
       }
-      return new NativeEventSource(url, opts);
-    };
-    WrappedES.prototype = NativeEventSource.prototype;
+      return new TargetES(url, opts);
+    }, "EventSource");
+    Wrapped.prototype = TargetES.prototype;
+    return Wrapped;
+  }
+  if (NativeEventSource) {
+    const WrappedES = makeHardenedEventSource(NativeEventSource);
     try {
       Object.defineProperty(globalThis, "EventSource", {
         value: WrappedES,
@@ -964,8 +994,8 @@
   }
 
   // 9. Block `WebTransport` (HTTP/3 QUIC) to unallowlisted third-party hosts on active checkouts
-  if (NativeWebTransport) {
-    const WrappedWT = function hearthWebTransport(url, opts) {
+  function makeHardenedWebTransport(TargetWT) {
+    const Wrapped = maskFn(function WebTransport(url, opts) {
       const urlStr = String(url || "");
       if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
         notifyBridge("webtransport_blocked", {
@@ -973,13 +1003,17 @@
           destinationUrl: urlStr.slice(0, 240),
         });
         throw new DOMException(
-          "WebTransport blocked on payment checkout by Hearth Browser Shield",
+          "WebTransport blocked on payment checkout",
           "SecurityError"
         );
       }
-      return new NativeWebTransport(url, opts);
-    };
-    WrappedWT.prototype = NativeWebTransport.prototype;
+      return new TargetWT(url, opts);
+    }, "WebTransport");
+    Wrapped.prototype = TargetWT.prototype;
+    return Wrapped;
+  }
+  if (NativeWebTransport) {
+    const WrappedWT = makeHardenedWebTransport(NativeWebTransport);
     try {
       Object.defineProperty(globalThis, "WebTransport", {
         value: WrappedWT,
@@ -1011,8 +1045,8 @@
     return false;
   }
 
-  if (NativeWorker) {
-    const WrappedWorker = function hearthWorker(scriptURL, options) {
+  function makeHardenedWorker(TargetWorker, ctorName, errLabel) {
+    const Wrapped = maskFn(function Worker(scriptURL, options) {
       const urlStr = String(scriptURL || "");
       if (
         sensitiveFormMode &&
@@ -1024,15 +1058,20 @@
           destinationUrl: urlStr.slice(0, 240),
         });
         throw new DOMException(
-          "Untrusted cross-origin Worker blocked on payment checkout by Hearth Browser Shield",
+          `Untrusted ${errLabel} blocked on payment checkout`,
           "SecurityError"
         );
       }
       return options !== undefined
-        ? new NativeWorker(scriptURL, options)
-        : new NativeWorker(scriptURL);
-    };
-    WrappedWorker.prototype = NativeWorker.prototype;
+        ? new TargetWorker(scriptURL, options)
+        : new TargetWorker(scriptURL);
+    }, ctorName);
+    Wrapped.prototype = TargetWorker.prototype;
+    return Wrapped;
+  }
+
+  if (NativeWorker) {
+    const WrappedWorker = makeHardenedWorker(NativeWorker, "Worker", "cross-origin Worker");
     try {
       Object.defineProperty(globalThis, "Worker", {
         value: WrappedWorker,
@@ -1045,27 +1084,7 @@
   }
 
   if (NativeSharedWorker) {
-    const WrappedSW = function hearthSharedWorker(scriptURL, options) {
-      const urlStr = String(scriptURL || "");
-      if (
-        sensitiveFormMode &&
-        /^https?:/i.test(urlStr) &&
-        !isAllowedDestinationSync(urlStr)
-      ) {
-        notifyBridge("worker_exfil_blocked", {
-          pageUrl: location.href,
-          destinationUrl: urlStr.slice(0, 240),
-        });
-        throw new DOMException(
-          "Untrusted SharedWorker blocked on payment checkout by Hearth Browser Shield",
-          "SecurityError"
-        );
-      }
-      return options !== undefined
-        ? new NativeSharedWorker(scriptURL, options)
-        : new NativeSharedWorker(scriptURL);
-    };
-    WrappedSW.prototype = NativeSharedWorker.prototype;
+    const WrappedSW = makeHardenedWorker(NativeSharedWorker, "SharedWorker", "SharedWorker");
     try {
       Object.defineProperty(globalThis, "SharedWorker", {
         value: WrappedSW,
@@ -1078,18 +1097,18 @@
   }
 
   if (nativeWorkerPostMessage && typeof Worker !== "undefined") {
-    Worker.prototype.postMessage = function hearthWorkerPostMessage(message, ...rest) {
+    Worker.prototype.postMessage = maskFn(function postMessage(message, ...rest) {
       if (checkWorkerMessage(message)) {
         return;
       }
       return nativeWorkerPostMessage.call(this, message, ...rest);
-    };
+    }, "postMessage");
   }
 
   // 11. Guard `navigator.serviceWorker.register` against third-party persistent skimmer installation
   //     (allows legitimate first-party Shopify/Etsy/PWA service workers!)
   if (nativeSwRegister && navigator?.serviceWorker) {
-    const wrappedSwReg = function hearthSwRegister(scriptURL, options) {
+    const wrappedSwReg = maskFn(function register(scriptURL, options) {
       if (sensitiveFormMode && !isCurrentPageTrustedPaymentOrigin()) {
         const caller = extractExternalCallerFromStack(new Error().stack || "");
         if (caller) {
@@ -1100,14 +1119,14 @@
           });
           return NativePromise.reject(
             new DOMException(
-              "Third-party Service Worker registration blocked during checkout by Hearth Browser Shield",
+              "Third-party Service Worker registration blocked during checkout",
               "SecurityError"
             )
           );
         }
       }
       return nativeSwRegister(scriptURL, options);
-    };
+    }, "register");
     try {
       Object.defineProperty(navigator.serviceWorker, "register", {
         value: wrappedSwReg,
@@ -1116,6 +1135,113 @@
       });
     } catch {
       // ignore if frozen
+    }
+  }
+
+  // 12. Defeat Synchronous Blank-Iframe Escape (`iframe.contentWindow.fetch` / `RTCPeerConnection` / `XHR`):
+  //     When a skimmer appends a fresh `about:blank` iframe and grabs `iframe.contentWindow.fetch`
+  //     synchronously before content_scripts inject into that frame, harden its sinks immediately!
+  //     Cross-origin iframes (Stripe, Adyen, PayPal, 3DS2) throw on access inside try/catch and are untouched.
+  const hardenedSubWindows = new WeakSet();
+  function hardenSubWindow(subWin) {
+    if (!subWin || subWin === window || hardenedSubWindows.has(subWin)) return;
+    try {
+      // Accessing subWin.fetch or subWin.XMLHttpRequest throws SecurityError on cross-origin iframes.
+      if (typeof subWin.fetch === "function") {
+        const subNativeFetch = subWin.fetch.bind(subWin);
+        subWin.fetch = makeHardenedFetch(subNativeFetch);
+      }
+      if (subWin.XMLHttpRequest) {
+        hardenXhrProto(subWin.XMLHttpRequest);
+      }
+      if (subWin.navigator && typeof subWin.navigator.sendBeacon === "function") {
+        const subNativeBeacon = subWin.navigator.sendBeacon.bind(subWin.navigator);
+        const subWrappedBeacon = makeHardenedSendBeacon(subNativeBeacon);
+        try {
+          Object.defineProperty(subWin.navigator, "sendBeacon", {
+            value: subWrappedBeacon,
+            configurable: false,
+            writable: false,
+          });
+        } catch {
+          subWin.navigator.sendBeacon = subWrappedBeacon;
+        }
+      }
+      if (subWin.WebSocket) {
+        hardenWebSocketProto(subWin.WebSocket);
+      }
+      if (typeof subWin.RTCPeerConnection === "function") {
+        const subWrappedRtc = makeHardenedRTC(subWin.RTCPeerConnection);
+        try {
+          Object.defineProperty(subWin, "RTCPeerConnection", {
+            value: subWrappedRtc,
+            configurable: false,
+            writable: false,
+          });
+        } catch {
+          subWin.RTCPeerConnection = subWrappedRtc;
+        }
+      }
+      if (typeof subWin.WebTransport === "function") {
+        const subWrappedWt = makeHardenedWebTransport(subWin.WebTransport);
+        try {
+          Object.defineProperty(subWin, "WebTransport", {
+            value: subWrappedWt,
+            configurable: false,
+            writable: false,
+          });
+        } catch {
+          subWin.WebTransport = subWrappedWt;
+        }
+      }
+      if (typeof subWin.EventSource === "function") {
+        subWin.EventSource = makeHardenedEventSource(subWin.EventSource);
+      }
+      if (typeof subWin.Worker === "function") {
+        subWin.Worker = makeHardenedWorker(subWin.Worker, "Worker", "cross-origin Worker");
+      }
+      hardenedSubWindows.add(subWin);
+    } catch {
+      // Cross-origin iframe (Stripe, Adyen, PayPal, etc.): leave completely untouched.
+    }
+  }
+
+  if (typeof HTMLIFrameElement !== "undefined") {
+    const cwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow");
+    if (cwDesc && cwDesc.get) {
+      try {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+          configurable: true,
+          enumerable: cwDesc.enumerable,
+          get: maskFn(function contentWindow() {
+            const subWin = cwDesc.get.call(this);
+            hardenSubWindow(subWin);
+            return subWin;
+          }, "get contentWindow"),
+        });
+      } catch {
+        // ignore if non-configurable
+      }
+    }
+    const cdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentDocument");
+    if (cdDesc && cdDesc.get) {
+      try {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentDocument", {
+          configurable: true,
+          enumerable: cdDesc.enumerable,
+          get: maskFn(function contentDocument() {
+            const subDoc = cdDesc.get.call(this);
+            try {
+              if (subDoc?.defaultView) hardenSubWindow(subDoc.defaultView);
+            } catch {
+              // ignore cross-origin
+            }
+            return subDoc;
+          }, "get contentDocument"),
+        });
+      } catch {
+        // ignore if non-configurable
+      }
     }
   }
 
@@ -1176,16 +1302,16 @@
   const nativeReqFullscreen =
     Element.prototype.requestFullscreen || Element.prototype.webkitRequestFullscreen;
   if (typeof nativeReqFullscreen === "function") {
-    const wrappedFs = function hearthRequestFullscreen(...args) {
+    const wrappedFs = maskFn(function requestFullscreen(...args) {
       sawFullscreenAttempt = true;
       if (looksLikeScarewarePageSync()) {
         disarmScarewareTrap();
         return NativePromise.reject(
-          new DOMException("Fullscreen blocked on scareware page by Tirion Hearth", "NotAllowedError")
+          new DOMException("Fullscreen request denied", "NotAllowedError")
         );
       }
       return nativeReqFullscreen.apply(this, args);
-    };
+    }, "requestFullscreen");
     try {
       Element.prototype.requestFullscreen = wrappedFs;
       if ("webkitRequestFullscreen" in Element.prototype) {
@@ -1199,16 +1325,16 @@
   if (navigator?.keyboard && typeof navigator.keyboard.lock === "function") {
     const nativeKbLock = navigator.keyboard.lock.bind(navigator.keyboard);
     try {
-      navigator.keyboard.lock = function hearthKeyboardLock(...args) {
+      navigator.keyboard.lock = maskFn(function lock(...args) {
         sawKeyboardLockAttempt = true;
         if (looksLikeScarewarePageSync()) {
           disarmScarewareTrap();
           return NativePromise.reject(
-            new DOMException("Keyboard lock blocked on scareware page by Tirion Hearth", "NotAllowedError")
+            new DOMException("Keyboard lock denied", "NotAllowedError")
           );
         }
         return nativeKbLock(...args);
-      };
+      }, "lock");
     } catch {
       // ignore
     }
@@ -1217,7 +1343,7 @@
   if (globalThis.speechSynthesis && typeof globalThis.speechSynthesis.speak === "function") {
     const nativeSpeak = globalThis.speechSynthesis.speak.bind(globalThis.speechSynthesis);
     try {
-      globalThis.speechSynthesis.speak = function hearthSpeechSpeak(utterance) {
+      globalThis.speechSynthesis.speak = maskFn(function speak(utterance) {
         const spoken = String(utterance?.text || "").toLowerCase();
         if (
           /(virus|trojan|defender|call support|microsoft|apple security|do not restart|infected)/.test(
@@ -1230,7 +1356,7 @@
           return;
         }
         return nativeSpeak(utterance);
-      };
+      }, "speak");
     } catch {
       // ignore
     }

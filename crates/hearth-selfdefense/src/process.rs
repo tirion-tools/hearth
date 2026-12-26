@@ -14,7 +14,10 @@ pub struct HardeningStatus {
 ///
 /// - **Linux:** sets `PR_SET_DUMPABLE = 0` (blocks same-user `ptrace` attach, `/proc/<pid>/mem`
 ///   reads/writes, and core dumps) and `PR_SET_NO_NEW_PRIVS = 1`.
-/// - **Windows:** replaces the process DACL with a restrictive DACL via `SetSecurityInfo`
+/// - **macOS:** sets `PT_DENY_ATTACH` (blocks same-user `ptrace` / debugger attachment) and
+///   disables core dumps (`RLIMIT_CORE = 0`).
+/// - **Windows:** applies `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (blocks DLL
+///   planting) and replaces the process DACL with a restrictive DACL via `SetSecurityInfo`
 ///   (`PROTECTED_DACL_SECURITY_INFORMATION`) denying `PROCESS_TERMINATE`, `PROCESS_SUSPEND_RESUME`,
 ///   `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, and `WRITE_DAC` to non-elevated malware.
 pub fn harden_current_process() -> HardeningStatus {
@@ -23,17 +26,22 @@ pub fn harden_current_process() -> HardeningStatus {
         harden_linux()
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        harden_macos()
+    }
+
     #[cfg(windows)]
     {
         harden_windows()
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         HardeningStatus {
             anti_ptrace_or_dacl_applied: false,
             no_new_privs_applied: false,
-            notes: vec!["platform does not expose Linux prctl or Windows DACL hardening".to_string()],
+            notes: vec!["platform does not expose Linux prctl, macOS PT_DENY_ATTACH, or Windows DACL hardening".to_string()],
         }
     }
 }
@@ -59,10 +67,70 @@ pub fn detect_debugger_attached() -> Option<TamperAlert> {
         None
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_debugger()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn harden_macos() -> HardeningStatus {
+    let mut st = HardeningStatus::default();
+    // SAFETY: ptrace(PT_DENY_ATTACH, 0, NULL, 0) is the documented Darwin anti-attach syscall
+    // with no dereferenced pointers; returns 0 on success.
+    let rc = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+    if rc == 0 {
+        st.anti_ptrace_or_dacl_applied = true;
+        st.notes.push("macos ptrace(PT_DENY_ATTACH) enabled".to_string());
+    } else {
+        st.notes.push(format!("macos PT_DENY_ATTACH failed: rc={rc}"));
+    }
+
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit(RLIMIT_CORE, &zero) disables core dumps for this process.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) } == 0 {
+        st.no_new_privs_applied = true;
+        st.notes.push("macos RLIMIT_CORE=0 enabled".to_string());
+    }
+    st
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_debugger() -> Option<TamperAlert> {
+    let mut mib: [libc::c_int; 4] = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        unsafe { libc::getpid() },
+    ];
+    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::kinfo_proc>();
+    // SAFETY: sysctl fills `info` up to `size` bytes for the current process PID.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&mut info as *mut libc::kinfo_proc).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && (info.kp_proc.p_flag & libc::P_TRACED) != 0 {
+        return Some(TamperAlert::new(
+            crate::TamperKind::DebuggerAttached,
+            "macos_kinfo_proc_p_traced=1",
+        ));
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -106,9 +174,19 @@ fn harden_windows() -> HardeningStatus {
         DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let mut st = HardeningStatus::default();
+
+    // Restrict dynamic DLL loading strictly to System32 to neutralize DLL planting/hijacking.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } != 0 {
+        st.no_new_privs_applied = true;
+        st.notes
+            .push("windows SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) enabled".to_string());
+    }
 
     // Protected DACL SDDL:
     // - SY (SYSTEM) and BA (Built-in Administrators): GA (Generic All)
@@ -178,6 +256,10 @@ mod tests {
         {
             assert!(st.anti_ptrace_or_dacl_applied, "notes: {:?}", st.notes);
             assert!(is_dumpable_disabled());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(st.anti_ptrace_or_dacl_applied, "notes: {:?}", st.notes);
         }
         #[cfg(windows)]
         {

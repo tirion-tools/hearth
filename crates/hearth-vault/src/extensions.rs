@@ -87,6 +87,9 @@ pub enum ExtensionFindingKind {
     SleeperPermissionCreep,
     SuspiciousExtensionScript,
     UnpackedSideloadedExtension,
+    HearthShieldRemovedOrModified,
+    HearthShieldBlocklistedByPolicy,
+    HearthImpostorExtension,
     BaselineTampered,
 }
 
@@ -292,6 +295,33 @@ fn extension_key(ext: &InstalledExtensionRecord) -> String {
     format!("{}::{}::{}", ext.browser, ext.profile, ext.id)
 }
 
+/// Official Firefox Gecko add-on ID for Tirion Hearth Browser Shield.
+pub const OFFICIAL_HEARTH_GECKO_ID: &str = "hearth-browser-shield@tirion.tools";
+
+/// Identify whether an extension record represents Tirion Hearth Browser Shield itself.
+pub fn is_hearth_browser_shield(ext: &InstalledExtensionRecord) -> bool {
+    if ext.id.eq_ignore_ascii_case(OFFICIAL_HEARTH_GECKO_ID) {
+        return true;
+    }
+    let name_lower = ext.name.to_ascii_lowercase();
+    name_lower.contains("tirion hearth") && name_lower.contains("browser shield")
+}
+
+/// Real Tirion Hearth Browser Shield strictly uses minimal permissions (`storage`, `tabs`)
+/// and NEVER requests cookies, clipboardRead, debugger, webRequest, proxy, or host wildcards.
+fn looks_like_hearth_impostor(ext: &InstalledExtensionRecord) -> bool {
+    let name_lower = ext.name.to_ascii_lowercase();
+    let claims_hearth_brand = (name_lower.contains("tirion") && name_lower.contains("hearth"))
+        || name_lower.contains("hearth browser shield")
+        || name_lower.contains("hearth security shield");
+    if !claims_hearth_brand {
+        return false;
+    }
+    !high_risk_perm_set(ext).is_empty()
+        || !ext.script_red_flags.is_empty()
+        || ext.suspicious_unpacked_path
+}
+
 /// Pure, deterministic evaluator for browser extensions, permission creep diffs, and managed
 /// browser policies (strictly gated by `domain_status.domain_joined`).
 pub fn evaluate_extensions_and_policies(
@@ -302,8 +332,48 @@ pub fn evaluate_extensions_and_policies(
     managed_browser_trusted: bool,
     out: &mut Vec<ExtensionAuditFinding>,
 ) {
-    // 1. Managed browser policies ("Managed by your organization" / ExtensionInstallForcelist)
+    let mut known_hearth_ids: BTreeSet<String> = BTreeSet::new();
+    known_hearth_ids.insert(OFFICIAL_HEARTH_GECKO_ID.to_string());
+    for ext in extensions {
+        if is_hearth_browser_shield(ext) {
+            known_hearth_ids.insert(ext.id.to_ascii_lowercase());
+        }
+    }
+    if let Some(prev_map) = previous_baseline {
+        for ext in prev_map.extensions.values() {
+            if is_hearth_browser_shield(ext) {
+                known_hearth_ids.insert(ext.id.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // 1. Managed browser policies ("Managed by your organization" / Forcelist / Blocklist)
     for pol in managed_policies {
+        if pol.policy_key == "ExtensionInstallBlocklist" {
+            let val_lower = pol.raw_value.trim().to_ascii_lowercase();
+            let blocks_hearth = known_hearth_ids.contains(&val_lower)
+                || (!domain_status.domain_joined && val_lower == "*");
+            if blocks_hearth {
+                out.push(ExtensionAuditFinding {
+                    kind: ExtensionFindingKind::HearthShieldBlocklistedByPolicy,
+                    severity: IncidentSeverity::Critical,
+                    title: format!(
+                        "A browser policy is blocking Hearth Browser Shield in {}",
+                        pol.browser
+                    ),
+                    plain_summary: "An ExtensionInstallBlocklist policy entry blocks Tirion Hearth Browser Shield from running. Targeted malware uses browser blocklist policies to silently disable security extensions.".to_string(),
+                    action: format!(
+                        "Remove the unexpected ExtensionInstallBlocklist entry from {} and restart {}.",
+                        pol.source_path, pol.browser
+                    ),
+                    technical_detail: format!(
+                        "browser={} key={} path={} value={}",
+                        pol.browser, pol.policy_key, pol.source_path, pol.raw_value
+                    ),
+                });
+            }
+            continue;
+        }
         if !domain_status.domain_joined {
             // HARD GUARDRAIL: Home PCs NEVER get a casual "trust work policy" bypass.
             out.push(ExtensionAuditFinding {
@@ -359,8 +429,34 @@ pub fn evaluate_extensions_and_policies(
         }
     }
 
-    // 2. Installed extensions: sleeper permission-creep diff + first-run red flags
+    // 2. Installed extensions: impostor check, sleeper permission-creep diff, and red flags
+    let mut current_keys: BTreeMap<String, &InstalledExtensionRecord> = BTreeMap::new();
     for ext in extensions {
+        current_keys.insert(extension_key(ext), ext);
+        if looks_like_hearth_impostor(ext) {
+            out.push(ExtensionAuditFinding {
+                kind: ExtensionFindingKind::HearthImpostorExtension,
+                severity: IncidentSeverity::Critical,
+                title: format!(
+                    "Possible fake Tirion Hearth extension \"{}\" in {}",
+                    ext.name, ext.browser
+                ),
+                plain_summary: "An extension claiming to be Tirion Hearth requests dangerous permissions or contains suspicious code. Real Hearth Browser Shield only needs storage and tabs permissions.".to_string(),
+                action: format!(
+                    "Remove \"{}\" from {} immediately and install Hearth Browser Shield only from https://tirion.tools/hearth.",
+                    ext.name, ext.browser
+                ),
+                technical_detail: format!(
+                    "browser={} id={} version={} high_risk_perms=[{}] flags=[{}]",
+                    ext.browser,
+                    ext.id,
+                    ext.version,
+                    high_risk_perm_set(ext).into_iter().collect::<Vec<_>>().join(","),
+                    ext.script_red_flags.join(",")
+                ),
+            });
+            continue;
+        }
         if ext.suspicious_unpacked_path {
             out.push(ExtensionAuditFinding {
                 kind: ExtensionFindingKind::UnpackedSideloadedExtension,
@@ -447,6 +543,62 @@ pub fn evaluate_extensions_and_policies(
                             newly_added.join(",")
                         ),
                     });
+                }
+            }
+        }
+    }
+
+    // 3. Cross-watch Hearth Browser Shield itself against the HMAC-signed baseline:
+    //    catch silent uninstallation, deletion, or same-version on-disk tampering.
+    if let Some(prev_map) = previous_baseline {
+        for (key, prev) in &prev_map.extensions {
+            if !is_hearth_browser_shield(prev) {
+                continue;
+            }
+            match current_keys.get(key) {
+                None => {
+                    out.push(ExtensionAuditFinding {
+                        kind: ExtensionFindingKind::HearthShieldRemovedOrModified,
+                        severity: IncidentSeverity::Critical,
+                        title: format!(
+                            "Hearth Browser Shield disappeared from {} ({})",
+                            prev.browser, prev.profile
+                        ),
+                        plain_summary: "Hearth Browser Shield was installed previously but is no longer present in your browser profile. Targeted malware sometimes deletes security extensions from disk.".to_string(),
+                        action: format!(
+                            "Check {} Extensions. If you did not uninstall Hearth Browser Shield, reinstall it and run a full antivirus scan.",
+                            prev.browser
+                        ),
+                        technical_detail: format!(
+                            "browser={} profile={} id={} prev_version={}",
+                            prev.browser, prev.profile, prev.id, prev.version
+                        ),
+                    });
+                }
+                Some(cur) => {
+                    if cur.version == prev.version
+                        && !prev.manifest_sha256.is_empty()
+                        && !cur.manifest_sha256.is_empty()
+                        && cur.manifest_sha256 != prev.manifest_sha256
+                    {
+                        out.push(ExtensionAuditFinding {
+                            kind: ExtensionFindingKind::HearthShieldRemovedOrModified,
+                            severity: IncidentSeverity::Critical,
+                            title: format!(
+                                "Hearth Browser Shield files were modified on disk in {}",
+                                cur.browser
+                            ),
+                            plain_summary: "Hearth Browser Shield's manifest changed without a version update. Malware sometimes patches installed security extensions to neutralize them.".to_string(),
+                            action: format!(
+                                "Remove and reinstall Hearth Browser Shield in {} from the official store or signed release.",
+                                cur.browser
+                            ),
+                            technical_detail: format!(
+                                "browser={} id={} version={} prev_sha256={} cur_sha256={}",
+                                cur.browser, cur.id, cur.version, prev.manifest_sha256, cur.manifest_sha256
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -852,15 +1004,21 @@ pub fn discover_managed_browser_policies() -> Vec<ManagedPolicyEntry> {
 
     #[cfg(target_os = "windows")]
     {
-        let reg_paths: &[(&str, &str)] = &[
-            ("Google Chrome", r"HKLM\Software\Policies\Google\Chrome\ExtensionInstallForcelist"),
-            ("Google Chrome", r"HKCU\Software\Policies\Google\Chrome\ExtensionInstallForcelist"),
-            ("Microsoft Edge", r"HKLM\Software\Policies\Microsoft\Edge\ExtensionInstallForcelist"),
-            ("Microsoft Edge", r"HKCU\Software\Policies\Microsoft\Edge\ExtensionInstallForcelist"),
-            ("Brave", r"HKLM\Software\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"),
-            ("Brave", r"HKCU\Software\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"),
+        let reg_paths: &[(&str, &str, &str)] = &[
+            ("Google Chrome", "ExtensionInstallForcelist", r"HKLM\Software\Policies\Google\Chrome\ExtensionInstallForcelist"),
+            ("Google Chrome", "ExtensionInstallForcelist", r"HKCU\Software\Policies\Google\Chrome\ExtensionInstallForcelist"),
+            ("Google Chrome", "ExtensionInstallBlocklist", r"HKLM\Software\Policies\Google\Chrome\ExtensionInstallBlocklist"),
+            ("Google Chrome", "ExtensionInstallBlocklist", r"HKCU\Software\Policies\Google\Chrome\ExtensionInstallBlocklist"),
+            ("Microsoft Edge", "ExtensionInstallForcelist", r"HKLM\Software\Policies\Microsoft\Edge\ExtensionInstallForcelist"),
+            ("Microsoft Edge", "ExtensionInstallForcelist", r"HKCU\Software\Policies\Microsoft\Edge\ExtensionInstallForcelist"),
+            ("Microsoft Edge", "ExtensionInstallBlocklist", r"HKLM\Software\Policies\Microsoft\Edge\ExtensionInstallBlocklist"),
+            ("Microsoft Edge", "ExtensionInstallBlocklist", r"HKCU\Software\Policies\Microsoft\Edge\ExtensionInstallBlocklist"),
+            ("Brave", "ExtensionInstallForcelist", r"HKLM\Software\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"),
+            ("Brave", "ExtensionInstallForcelist", r"HKCU\Software\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"),
+            ("Brave", "ExtensionInstallBlocklist", r"HKLM\Software\Policies\BraveSoftware\Brave\ExtensionInstallBlocklist"),
+            ("Brave", "ExtensionInstallBlocklist", r"HKCU\Software\Policies\BraveSoftware\Brave\ExtensionInstallBlocklist"),
         ];
-        for (browser, key) in reg_paths {
+        for (browser, policy_key, key) in reg_paths {
             if let Ok(output) = Command::new("reg").args(["query", key]).output() {
                 if output.status.success() {
                     let text = String::from_utf8_lossy(&output.stdout);
@@ -876,8 +1034,9 @@ pub fn discover_managed_browser_policies() -> Vec<ManagedPolicyEntry> {
                                 out.push(ManagedPolicyEntry {
                                     browser: (*browser).to_string(),
                                     source_path: (*key).to_string(),
-                                    policy_key: "ExtensionInstallForcelist".to_string(),
-                                    official_store_url: is_official_extension_update_url(&val),
+                                    policy_key: (*policy_key).to_string(),
+                                    official_store_url: *policy_key == "ExtensionInstallForcelist"
+                                        && is_official_extension_update_url(&val),
                                     raw_value: val,
                                 });
                             }
@@ -906,6 +1065,15 @@ pub fn discover_managed_browser_policies() -> Vec<ManagedPolicyEntry> {
                         raw_value: "ExtensionInstallForcelist (managed plist)".to_string(),
                     });
                 }
+                if raw.contains("ExtensionInstallBlocklist") {
+                    out.push(ManagedPolicyEntry {
+                        browser: (*browser).to_string(),
+                        source_path: (*p).to_string(),
+                        policy_key: "ExtensionInstallBlocklist".to_string(),
+                        official_store_url: false,
+                        raw_value: "*".to_string(),
+                    });
+                }
             }
         }
     }
@@ -913,7 +1081,8 @@ pub fn discover_managed_browser_policies() -> Vec<ManagedPolicyEntry> {
     out
 }
 
-/// Parse a Chromium JSON managed policy file for `ExtensionInstallForcelist` / `ExtensionInstallSources`.
+/// Parse a Chromium JSON managed policy file for `ExtensionInstallForcelist`,
+/// `ExtensionInstallSources`, and `ExtensionInstallBlocklist`.
 pub fn parse_managed_policy_json(
     browser: &str,
     source_path: &str,
@@ -923,7 +1092,11 @@ pub fn parse_managed_policy_json(
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return;
     };
-    for key in ["ExtensionInstallForcelist", "ExtensionInstallSources"] {
+    for key in [
+        "ExtensionInstallForcelist",
+        "ExtensionInstallSources",
+        "ExtensionInstallBlocklist",
+    ] {
         if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
             for item in arr.iter().take(64).filter_map(|x| x.as_str()) {
                 out.push(ManagedPolicyEntry {

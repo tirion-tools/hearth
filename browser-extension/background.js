@@ -138,12 +138,26 @@ ext.tabs.onRemoved.addListener((tabId) => {
   tabStatus.delete(tabId);
 });
 
+function isFromOwnPopup(sender) {
+  if (!sender || sender.tab) return false;
+  try {
+    const popupUrl = ext.runtime.getURL("popup.html");
+    return typeof sender.url === "string" && sender.url.startsWith(popupUrl);
+  } catch {
+    return false;
+  }
+}
+
 ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     const tabId = sender?.tab?.id;
     const senderUrl = sender?.tab?.url || msg?.pageUrl || "";
 
     if (msg?.type === "hearth_get_popup_state") {
+      if (!isFromOwnPopup(sender)) {
+        sendResponse({ error: "forbidden" });
+        return;
+      }
       const activeTabs = await ext.tabs.query({ active: true, currentWindow: true });
       const active = activeTabs[0];
       const host = (() => {
@@ -168,8 +182,12 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     if (msg?.type === "hearth_toggle_pause") {
-      const host = String(msg.host || "").toLowerCase();
-      if (!host) {
+      if (!isFromOwnPopup(sender)) {
+        sendResponse({ ok: false, error: "forbidden" });
+        return;
+      }
+      const host = String(msg.host || "").trim().toLowerCase();
+      if (!host || !/^[a-z0-9.-]{1,253}$/.test(host)) {
         sendResponse({ ok: false });
         return;
       }

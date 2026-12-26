@@ -10,6 +10,7 @@ members = [
 ]
 exclude = [
     "crates/hearth-wasm-browser",
+    "fuzz",
 ]
 
 [workspace.package]

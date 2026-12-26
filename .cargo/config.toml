@@ -1,0 +1,4 @@
+# Windows MSVC DLL-hijack hardening: instruct the Windows PE loader to search
+# ONLY %SystemRoot%\System32 for dependent OS DLLs (blocks side-loaded DLL planting).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

@@ -1,6 +1,9 @@
-; Inno Setup user-scope installer for Tirion Hearth (no UAC/admin required).
+; Inno Setup installer for Tirion Hearth.
+; Defaults to Program Files (elevated once at install so standard-user malware cannot
+; overwrite hearth-*.exe on disk; daemons still run strictly unprivileged as the signed-in user).
+; Non-admin users can still pick user-scope install via the built-in Inno Setup dialog.
 ; Bundles: hearth-desktop.exe, hearth-guard.exe, hearth-vault.exe, hearth-radar.exe
-; Build with: iscc /DMyAppVersion=0.1.0 packaging\windows\hearth.iss
+; Build with: iscc /DMyAppVersion=0.3.0 packaging\windows\hearth.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.3.0"
@@ -13,9 +16,9 @@ AppVersion={#MyAppVersion}
 AppPublisher=Tirion
 AppPublisherURL=https://tirion.tools/hearth
 AppSupportURL=https://github.com/tirion-tools/hearth
-DefaultDirName={localappdata}\Programs\Tirion Hearth
+DefaultDirName={autopf}\Tirion Hearth
 DefaultGroupName=Tirion Hearth
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 OutputBaseFilename=hearth-{#MyAppVersion}-windows-x86_64-setup
 Compression=lzma2/ultra64

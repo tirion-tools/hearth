@@ -34,6 +34,7 @@ jobs:
         run: |
           ./browser-extension/build.sh
           for f in browser-extension/*.js; do node --check "$f"; done
+          node browser-extension/test-sentinel.mjs
           node browser-extension/test-wasm.mjs
       - name: Verify Ubuntu .deb packaging script
         run: |
@@ -72,6 +73,26 @@ jobs:
           $outDir = (Resolve-Path dist-win-check).Path
           & $iscc "/DMyAppVersion=0.0.0-ci" "/O$outDir" "packaging\windows\hearth.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos:
+    name: macOS Build, Test & Packaging
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & test workspace on macOS
+        run: cargo test --workspace --release
+      - name: Verify macOS packaging script
+        run: |
+          set -euo pipefail
+          cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          chmod +x packaging/macos/build-macos.sh
+          ./packaging/macos/build-macos.sh "$VER" target/release /tmp/hearth-macos-check aarch64
+          tar -tzf "/tmp/hearth-macos-check/hearth-v${VER}-macos-aarch64.tar.gz"
 
   security-audit:
     name: RustSec Audit

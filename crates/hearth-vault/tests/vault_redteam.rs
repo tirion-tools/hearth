@@ -572,3 +572,148 @@ fn redteam_sleeper_extensions_domain_join_policy_gate_and_hmac_baseline_tamper()
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn redteam_crosswatch_catches_targeted_hearth_extension_and_autostart_sabotage() {
+    use std::collections::BTreeMap;
+    use hearth_vault::{
+        DomainJoinStatus, ExtensionBaseline, ExtensionFindingKind, IncidentSeverity,
+        InstalledExtensionRecord, ManagedPolicyEntry, PersistenceBaseline, PersistenceEntry,
+        PersistenceFindingKind, evaluate_extensions_and_policies, evaluate_persistence_entries,
+        parse_managed_policy_json,
+    };
+
+    let home_pc = DomainJoinStatus {
+        domain_joined: false,
+        evidence: "Personal home PC".into(),
+    };
+
+    // 1. Signed baseline knows real Hearth Browser Shield is installed in Chrome & Firefox
+    let hearth_chrome = InstalledExtensionRecord {
+        browser: "Google Chrome".into(),
+        profile: "Default".into(),
+        id: "pppppppppppppppppppppppppppppppp".into(),
+        name: "Tirion Hearth — Browser Shield".into(),
+        version: "0.3.0".into(),
+        permissions: vec!["storage".into(), "tabs".into()],
+        host_permissions: vec![],
+        install_path: "/home/u/.config/google-chrome/Default/Extensions/ppp/0.3.0".into(),
+        suspicious_unpacked_path: false,
+        script_red_flags: vec![],
+        manifest_sha256: "111111".into(),
+    };
+    let hearth_firefox = InstalledExtensionRecord {
+        browser: "Firefox".into(),
+        profile: "default-release".into(),
+        id: "hearth-browser-shield@tirion.tools".into(),
+        name: "Tirion Hearth — Browser Shield".into(),
+        version: "0.3.0".into(),
+        permissions: vec!["storage".into(), "tabs".into()],
+        host_permissions: vec![],
+        install_path: "/home/u/.mozilla/firefox/default/extensions/hearth.xpi".into(),
+        suspicious_unpacked_path: false,
+        script_red_flags: vec![],
+        manifest_sha256: "222222".into(),
+    };
+    let mut prev = BTreeMap::new();
+    prev.insert(
+        "Google Chrome::Default::pppppppppppppppppppppppppppppppp".into(),
+        hearth_chrome.clone(),
+    );
+    prev.insert(
+        "Firefox::default-release::hearth-browser-shield@tirion.tools".into(),
+        hearth_firefox.clone(),
+    );
+    let baseline = ExtensionBaseline {
+        schema_version: 1,
+        extensions: prev,
+    };
+
+    // Scenario A: Malware deletes Chrome Hearth Shield, patches Firefox Hearth manifest in place,
+    // drops an impostor "Tirion Hearth Pro" with cookies permission, and adds ExtensionInstallBlocklist.
+    let mut tampered_ff = hearth_firefox.clone();
+    tampered_ff.manifest_sha256 = "deadbeef".into();
+    let impostor = InstalledExtensionRecord {
+        browser: "Google Chrome".into(),
+        profile: "Default".into(),
+        id: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".into(),
+        name: "Tirion Hearth Pro Browser Shield".into(),
+        version: "1.0.0".into(),
+        permissions: vec!["storage".into(), "cookies".into()],
+        host_permissions: vec!["<all_urls>".into()],
+        install_path: "/home/u/.config/google-chrome/Default/Extensions/zzz/1.0.0".into(),
+        suspicious_unpacked_path: false,
+        script_red_flags: vec![],
+        manifest_sha256: "333333".into(),
+    };
+    let mut policies: Vec<ManagedPolicyEntry> = Vec::new();
+    parse_managed_policy_json(
+        "Google Chrome",
+        "/etc/opt/chrome/policies/managed/evil.json",
+        r#"{"ExtensionInstallBlocklist": ["pppppppppppppppppppppppppppppppp"]}"#,
+        &mut policies,
+    );
+
+    let mut findings = Vec::new();
+    evaluate_extensions_and_policies(
+        &[tampered_ff, impostor],
+        &policies,
+        Some(&baseline),
+        &home_pc,
+        false,
+        &mut findings,
+    );
+
+    assert!(
+        findings.iter().any(|f| f.kind == ExtensionFindingKind::HearthShieldBlocklistedByPolicy
+            && f.severity == IncidentSeverity::Critical),
+        "must catch ExtensionInstallBlocklist targeting Hearth: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.kind == ExtensionFindingKind::HearthImpostorExtension
+            && f.severity == IncidentSeverity::Critical),
+        "must catch impostor Tirion Hearth extension requesting cookies: {findings:?}"
+    );
+    let removed_or_mod_count = findings
+        .iter()
+        .filter(|f| f.kind == ExtensionFindingKind::HearthShieldRemovedOrModified)
+        .count();
+    assert_eq!(
+        removed_or_mod_count, 2,
+        "must catch BOTH Chrome deletion AND Firefox same-version manifest modification: {findings:?}"
+    );
+
+    // Scenario B: Malware deletes Hearth's own LaunchAgent / systemd autostart entry before reboot
+    // AND adds --disable-extensions to a browser launcher.
+    let mut prev_pers = BTreeMap::new();
+    prev_pers.insert(
+        "launchagent:tools.tirion.hearth-guard.plist".into(),
+        PersistenceEntry {
+            id: "launchagent:tools.tirion.hearth-guard.plist".into(),
+            category: "macOS LaunchAgent".into(),
+            source_path: "/Users/parent/Library/LaunchAgents/tools.tirion.hearth-guard.plist".into(),
+            command: "/usr/local/bin/hearth-guard run".into(),
+        },
+    );
+    let pers_base = PersistenceBaseline {
+        schema_version: 1,
+        entries: prev_pers,
+    };
+    let cur_pers = vec![PersistenceEntry {
+        id: "autostart:chrome".into(),
+        category: "Linux Autostart".into(),
+        source_path: "/home/u/.config/autostart/chrome.desktop".into(),
+        command: "google-chrome --disable-extensions".into(),
+    }];
+    let mut p_findings = Vec::new();
+    evaluate_persistence_entries(&cur_pers, Some(&pers_base), &mut p_findings);
+    assert!(
+        p_findings.iter().any(|f| f.kind == PersistenceFindingKind::HearthAutostartRemoved
+            && f.severity == IncidentSeverity::Critical),
+        "must catch removal of Hearth's own autostart entry: {p_findings:?}"
+    );
+    assert!(
+        p_findings.iter().any(|f| f.kind == PersistenceFindingKind::BrowserShortcutOrLaunchHijack),
+        "must catch --disable-extensions browser flag: {p_findings:?}"
+    );
+}

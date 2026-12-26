@@ -352,3 +352,55 @@ fn redteam_fossil_parsers_detect_2008_routers_tls_ssh_smbv1_and_zbtlink() {
     smb_rej[37..39].copy_from_slice(&0xFFFFu16.to_le_bytes());
     assert!(!parse_smbv1_negotiate_response(&smb_rej));
 }
+
+#[test]
+fn redteam_parser_fuzz_smoke_never_panics_on_hostile_binary_or_xml_inputs() {
+    use hearth_radar::fingerprint::{
+        parse_dns_txt_answer, parse_http_response, parse_rtsp_response,
+        parse_smbv1_negotiate_response, parse_ssh_kexinit_is_legacy_only,
+        parse_tls_server_records, parse_upnp_port_mapping_xml, parse_upnp_root_desc,
+        parse_x509_cert_fossils,
+    };
+    use hearth_radar::lan::{parse_ssdp_device_xml, parse_ssdp_response, validate_ssdp_location};
+
+    // Deterministic corpus of hostile binary & text edge cases (truncated lengths, huge ASN.1
+    // length fields, DNS compression pointer loops, XML bombs, NUL/CRLF smuggling, all-0xFF).
+    let huge_xml = format!("<root>{}</root>", "<friendlyName>".repeat(500));
+    let dns_loop = [
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00,
+        0x10, 0x00, 0x03, 0xC0, 0x0C, 0x00, 0x10, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02,
+        0xFF, 0xFF,
+    ];
+    let bad_der_len = [0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF, 0x17, 0xFF, 0x30, 0x39];
+    let bad_ssh_len = [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x14, 0x00, 0x00];
+    let all_ff = vec![0xFFu8; 512];
+    let all_zero = vec![0x00u8; 512];
+
+    let binary_cases: &[&[u8]] = &[
+        b"",
+        b"\x16\x03\x01\xff\xff",
+        &dns_loop,
+        &bad_der_len,
+        &bad_ssh_len,
+        &all_ff,
+        &all_zero,
+        huge_xml.as_bytes(),
+    ];
+
+    for bytes in binary_cases {
+        let _ = parse_tls_server_records(bytes);
+        let _ = parse_x509_cert_fossils(bytes);
+        let _ = parse_ssh_kexinit_is_legacy_only(bytes);
+        let _ = parse_dns_txt_answer(bytes, 0x1234);
+        let _ = parse_smbv1_negotiate_response(bytes);
+
+        let s = String::from_utf8_lossy(bytes);
+        let _ = parse_ssdp_response(&s);
+        let _ = validate_ssdp_location(&s, Ipv4Addr::new(192, 168, 1, 10));
+        let _ = parse_ssdp_device_xml(&s, Some(&s));
+        let _ = parse_http_response(&s, 80);
+        let _ = parse_rtsp_response(&s, 554);
+        let _ = parse_upnp_root_desc(&s);
+        let _ = parse_upnp_port_mapping_xml(&s);
+    }
+}

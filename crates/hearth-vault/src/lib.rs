@@ -42,11 +42,12 @@ pub use extensions::{
     DomainJoinStatus, ExtensionAuditFinding, ExtensionAuditReport, ExtensionBaseline,
     ExtensionFindingKind, InstalledExtensionRecord, ManagedPolicyEntry,
     discover_installed_extensions, discover_managed_browser_policies,
-    evaluate_extensions_and_policies, is_machine_domain_joined, run_extension_audit,
+    evaluate_extensions_and_policies, is_hearth_browser_shield, is_machine_domain_joined,
+    parse_managed_policy_json, run_extension_audit,
 };
 pub use persistence::{
     PersistenceAuditReport, PersistenceBaseline, PersistenceEntry, PersistenceFinding,
     PersistenceFindingKind, discover_persistence_entries, evaluate_persistence_entries,
-    inspect_persistence_command, run_persistence_audit,
+    inspect_persistence_command, is_hearth_autostart_entry, run_persistence_audit,
 };
 pub use vault_paths::{VaultTarget, VaultTargetKind, discover_real_vault_paths};

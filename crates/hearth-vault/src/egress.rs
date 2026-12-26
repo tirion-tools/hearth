@@ -126,7 +126,12 @@ pub fn list_outbound_connections() -> Vec<OutboundConnection> {
         list_windows_outbound_connections(&procs)
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        list_macos_outbound_connections(&procs)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = procs;
         Vec::new()
@@ -335,6 +340,84 @@ fn list_windows_outbound_connections(
     out
 }
 
+/// Parse `lsof -nP -iTCP -sTCP:ESTABLISHED -F pn` output into process-attributed public
+/// outbound connections (used on macOS without requiring root).
+pub fn parse_lsof_tcp_output(
+    raw: &str,
+    procs: &HashMap<u32, ProcessIdentity>,
+) -> Vec<OutboundConnection> {
+    let mut out = Vec::new();
+    let mut cur_pid: Option<u32> = None;
+    for line in raw.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            cur_pid = pid_str.trim().parse::<u32>().ok();
+        } else if let Some(name_str) = line.strip_prefix('n') {
+            let Some(pid) = cur_pid else {
+                continue;
+            };
+            let Some((local_part, remote_part)) = name_str.split_once("->") else {
+                continue;
+            };
+            let Some((_, local_port)) = parse_host_port(local_part) else {
+                continue;
+            };
+            let Some((remote_ip, remote_port)) = parse_host_port(remote_part) else {
+                continue;
+            };
+            if !is_public_internet_ip(remote_ip) {
+                continue;
+            }
+            let proc_info = procs.get(&pid).cloned().unwrap_or(ProcessIdentity {
+                pid,
+                ppid: None,
+                name: "unknown".to_string(),
+                exe_path: None,
+                cmdline: Vec::new(),
+            });
+            out.push(OutboundConnection {
+                pid,
+                process: proc_info,
+                remote_ip,
+                remote_port,
+                local_port,
+            });
+        }
+    }
+    out
+}
+
+fn parse_host_port(s: &str) -> Option<(IpAddr, u16)> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip_str, port_str) = rest.split_once("]:")?;
+        let ip: IpAddr = ip_str.parse().ok()?;
+        let port: u16 = port_str.parse().ok()?;
+        Some((ip, port))
+    } else {
+        let (ip_str, port_str) = trimmed.rsplit_once(':')?;
+        let ip: IpAddr = ip_str.parse().ok()?;
+        let port: u16 = port_str.parse().ok()?;
+        Some((ip, port))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_outbound_connections(
+    procs: &HashMap<u32, ProcessIdentity>,
+) -> Vec<OutboundConnection> {
+    let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_lsof_tcp_output(&raw, procs)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -351,5 +434,26 @@ mod tests {
         assert!(is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(149, 154, 167, 220))));
         assert!(is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(91, 108, 4, 5))));
         assert!(!is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn parses_macos_lsof_outbound_tcp_connections() {
+        let mut procs = HashMap::new();
+        procs.insert(
+            4242,
+            ProcessIdentity {
+                pid: 4242,
+                ppid: Some(1),
+                name: "stealer".to_string(),
+                exe_path: Some("/tmp/stealer".to_string()),
+                cmdline: vec![],
+            },
+        );
+        let sample = "p4242\nf12\nn192.168.1.20:51234->149.154.167.220:443\nn127.0.0.1:50000->127.0.0.1:8080\n";
+        let conns = parse_lsof_tcp_output(sample, &procs);
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].pid, 4242);
+        assert_eq!(conns[0].remote_port, 443);
+        assert!(is_telegram_drop_channel_ip(conns[0].remote_ip));
     }
 }

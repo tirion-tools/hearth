@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
@@ -14,7 +16,7 @@ pub enum ControlCommand {
     Quit,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl ControlCommand {
     pub fn as_wire(self) -> &'static str {
         match self {
@@ -43,14 +45,18 @@ pub fn run_daemon(cfg: GuardConfig) -> Result<(), String> {
     {
         linux::run_daemon(cfg)
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_daemon(cfg)
+    }
     #[cfg(windows)]
     {
         windows::run_daemon(cfg)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = cfg;
-        Err("hearth-guard clipboard daemon currently supports Linux and Windows; use `minuki install-hooks` for shell Enter-key protection.".to_string())
+        Err("hearth-guard clipboard daemon supports Linux, macOS, and Windows; use `minuki install-hooks` for shell Enter-key protection.".to_string())
     }
 }
 
@@ -59,13 +65,17 @@ pub fn send_control(cmd: ControlCommand) -> Result<String, String> {
     {
         linux::send_control(cmd)
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos::send_control(cmd)
+    }
     #[cfg(windows)]
     {
         windows::send_control(cmd)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = cmd;
-        Err("hearth-guard control is only supported on Linux and Windows.".to_string())
+        Err("hearth-guard control is only supported on Linux, macOS, and Windows.".to_string())
     }
 }

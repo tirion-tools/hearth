@@ -38,6 +38,7 @@ pub enum PersistenceFindingKind {
     SuspiciousPersistenceCommand,
     BrowserShortcutOrLaunchHijack,
     NewPersistenceEntry,
+    HearthAutostartRemoved,
     BaselineTampered,
 }
 
@@ -137,12 +138,61 @@ fn build_baseline(entries: &[PersistenceEntry]) -> PersistenceBaseline {
     }
 }
 
+/// Identify whether a persistence entry belongs to Tirion Hearth's own autostart protection.
+pub fn is_hearth_autostart_entry(entry: &PersistenceEntry) -> bool {
+    let combined = format!("{} {} {}", entry.id, entry.source_path, entry.command).to_ascii_lowercase();
+    combined.contains("hearth-guard")
+        || combined.contains("hearth-vault")
+        || combined.contains("hearth-desktop")
+        || combined.contains("tirionhearthguard")
+        || combined.contains("tirionhearthvault")
+        || combined.contains("tools.tirion.hearth")
+}
+
 /// Pure, deterministic evaluator for startup/persistence entries and baseline diffs.
 pub fn evaluate_persistence_entries(
     entries: &[PersistenceEntry],
     previous_baseline: Option<&PersistenceBaseline>,
     out: &mut Vec<PersistenceFinding>,
 ) {
+    let mut current_by_id: BTreeMap<&str, &PersistenceEntry> = BTreeMap::new();
+    for entry in entries {
+        current_by_id.insert(entry.id.as_str(), entry);
+    }
+
+    // Self-defense check: if one of Hearth's own startup entries disappeared from the signed
+    // baseline (malware disabling Hearth before next reboot), raise a Critical tamper alert.
+    if let Some(prev) = previous_baseline {
+        for (id, prev_entry) in &prev.entries {
+            if !is_hearth_autostart_entry(prev_entry) {
+                continue;
+            }
+            let still_intact = current_by_id
+                .get(id.as_str())
+                .map(|cur| is_hearth_autostart_entry(cur))
+                .unwrap_or(false);
+            if !still_intact {
+                out.push(PersistenceFinding {
+                    kind: PersistenceFindingKind::HearthAutostartRemoved,
+                    severity: IncidentSeverity::Critical,
+                    title: format!(
+                        "Hearth's automatic startup protection was removed ({})",
+                        prev_entry.category
+                    ),
+                    plain_summary: "A Hearth background startup entry was removed or altered so Hearth would not start automatically after your next reboot. Malware sometimes disables security autostart entries to survive restarts.".to_string(),
+                    action: format!(
+                        "Re-enable Hearth startup protection (missing entry: {}) and run a full antivirus scan.",
+                        prev_entry.source_path
+                    ),
+                    technical_detail: format!(
+                        "missing_hearth_autostart id={} category={} path={}",
+                        prev_entry.id, prev_entry.category, prev_entry.source_path
+                    ),
+                });
+            }
+        }
+    }
+
     for entry in entries {
         let reasons = inspect_persistence_command(&entry.command);
         let is_browser_hijack = reasons.iter().any(|r| r.starts_with("browser_flag_"));
@@ -220,6 +270,9 @@ pub fn inspect_persistence_command(cmd: &str) -> Vec<String> {
 
     if lower.contains("--load-extension") {
         reasons.push("browser_flag_load_extension".to_string());
+    }
+    if lower.contains("--disable-extensions") {
+        reasons.push("browser_flag_disable_extensions".to_string());
     }
     if lower.contains("--remote-debugging-port") {
         reasons.push("browser_flag_remote_debugging".to_string());

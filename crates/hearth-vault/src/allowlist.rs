@@ -105,6 +105,11 @@ pub fn is_anti_brick_protected(proc_info: &ProcessIdentity) -> bool {
         base,
         "systemd"
             | "init"
+            | "launchd"
+            | "windowserver"
+            | "loginwindow"
+            | "finder"
+            | "dock"
             | "dbus-daemon"
             | "dbus-broker"
             | "gnome-shell"
@@ -207,6 +212,7 @@ fn is_verified_browser_path(norm_lower: &str) -> bool {
         "/applications/google chrome.app/",
         "/applications/firefox.app/",
         "/applications/brave browser.app/",
+        "/applications/microsoft edge.app/",
         "/applications/safari.app/",
     ];
     BROWSER_FRAGMENTS.iter().any(|f| norm_lower.contains(f))

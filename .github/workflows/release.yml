@@ -31,6 +31,7 @@ jobs:
         run: |
           cargo build --release -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
           ./browser-extension/build.sh
+          node browser-extension/test-sentinel.mjs
           node browser-extension/test-wasm.mjs
 
       - name: Package Ubuntu .deb, tar.gz, and Browser Shield zip
@@ -98,9 +99,42 @@ jobs:
           name: dist-windows
           path: dist/*
 
+  build-macos:
+    name: Build macOS universal binaries & LaunchAgent bundle
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon & Intel binaries and create universal Mach-O binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          cargo build --release --target x86_64-apple-darwin -p hearth-desktop -p hearth-guard -p hearth-vault -p hearth-radar
+          mkdir -p target/universal dist
+          for bin in hearth-desktop hearth-guard hearth-vault hearth-radar; do
+            lipo -create \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin" \
+              -output "target/universal/$bin"
+            chmod +x "target/universal/$bin"
+          done
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          chmod +x packaging/macos/build-macos.sh
+          ./packaging/macos/build-macos.sh "$VER" target/universal dist universal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
   publish:
     name: Sign checksums & publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

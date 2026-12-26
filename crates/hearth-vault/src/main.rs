@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hearth_selfdefense::integrity::{
-    ProtectionPolicy, RmmPolicyMode, load_and_verify_policy, load_or_create_hmac_key,
-    save_protected_policy,
+    ProtectionPolicy, RmmPolicyMode, generate_guardian_ed25519_keypair,
+    load_and_verify_policy, load_and_verify_policy_full, load_or_create_hmac_key,
+    save_guardian_passphrase_policy, save_protected_policy, verify_guardian_passphrase_on_policy,
 };
 use hearth_vault::{
     ContainmentMode, CorrelationEngine, ProcessIdentity, VaultAlert, VaultEvent, VaultEventKind,
@@ -64,6 +65,18 @@ enum RmmPolicyCommand {
         #[arg(long)]
         clear_helper_note: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum GuardianLockCommand {
+    /// Show whether Guardian Lock is active on this computer's protection policy.
+    Status,
+    /// Enable Guardian Passphrase Lock (reads passphrase from HEARTH_GUARDIAN_PASSPHRASE or stdin).
+    Enable,
+    /// Disable Guardian Passphrase Lock (requires the current passphrase via HEARTH_GUARDIAN_PASSPHRASE or stdin).
+    Disable,
+    /// Generate an offline Ed25519 Guardian keypair for managing a family member's policy from another device.
+    Keygen,
 }
 
 #[derive(Subcommand)]
@@ -126,6 +139,11 @@ enum Commands {
     RmmPolicy {
         #[command(subcommand)]
         action: RmmPolicyCommand,
+    },
+    /// Lock or unlock Hearth's policy with an off-disk Guardian Passphrase or offline Ed25519 key.
+    GuardianLock {
+        #[command(subcommand)]
+        action: GuardianLockCommand,
     },
 }
 
@@ -270,6 +288,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::GuardianLock { action } => match handle_guardian_lock_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("guardian-lock error: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -397,6 +422,97 @@ fn handle_audit_persistence(json: bool, accept_baseline: bool) -> Result<(), Str
     Ok(())
 }
 
+fn read_guardian_passphrase(prompt: &str) -> Result<String, String> {
+    if let Ok(env_val) = std::env::var("HEARTH_GUARDIAN_PASSPHRASE") {
+        let trimmed = env_val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    use std::io::{self, Write};
+    eprint!("{prompt}: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading passphrase from stdin: {e}"))?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Guardian passphrase cannot be empty (set HEARTH_GUARDIAN_PASSPHRASE or enter via stdin)".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn handle_guardian_lock_cmd(action: GuardianLockCommand) -> Result<(), String> {
+    let cfg_dir = hearth_config_dir()?;
+    let key_path = cfg_dir.join("selfdefense.key");
+    let policy_path = cfg_dir.join("policy.json");
+    let hmac_key = load_or_create_hmac_key(&key_path)?;
+
+    match action {
+        GuardianLockCommand::Status => {
+            if !policy_path.exists() {
+                println!("Guardian Lock: inactive (no saved policy yet).");
+                return Ok(());
+            }
+            let verified = load_and_verify_policy_full(&policy_path, &hmac_key, 0, None)
+                .map_err(|t| format!("tampered policy file detected: {}", t.plain_summary))?;
+            if verified.policy.guardian_locked {
+                println!(
+                    "Guardian Lock: ACTIVE (seq={}, rmm_policy={:?}). Policy edits require the off-disk Guardian secret.",
+                    verified.policy.seq, verified.policy.rmm_policy
+                );
+            } else {
+                println!(
+                    "Guardian Lock: inactive (HMAC-SHA256 only, seq={}). Run `hearth-vault guardian-lock enable` to add an off-disk passphrase lock.",
+                    verified.policy.seq
+                );
+            }
+            Ok(())
+        }
+        GuardianLockCommand::Enable => {
+            let mut policy = if policy_path.exists() {
+                let existing = load_and_verify_policy(&policy_path, &hmac_key, 0)
+                    .map_err(|t| format!("tampered policy file detected: {}", t.plain_summary))?;
+                if existing.guardian_locked {
+                    return Err("Guardian Lock is already active on this policy. Disable it first with the current passphrase to rotate.".to_string());
+                }
+                existing
+            } else {
+                ProtectionPolicy::default()
+            };
+            let pass = read_guardian_passphrase("Enter new Guardian passphrase (min 8 chars)")?;
+            policy.seq = policy.seq.saturating_add(1);
+            save_guardian_passphrase_policy(&policy_path, &policy, &hmac_key, &pass)?;
+            println!(
+                "Guardian Passphrase Lock enabled (seq={}). Keep this passphrase off this computer.",
+                policy.seq
+            );
+            Ok(())
+        }
+        GuardianLockCommand::Disable => {
+            if !policy_path.exists() {
+                println!("Guardian Lock is already inactive.");
+                return Ok(());
+            }
+            let pass = read_guardian_passphrase("Enter current Guardian passphrase to unlock")?;
+            let mut policy = verify_guardian_passphrase_on_policy(&policy_path, &hmac_key, &pass)?;
+            policy.guardian_locked = false;
+            policy.seq = policy.seq.saturating_add(1);
+            save_protected_policy(&policy_path, &policy, &hmac_key)?;
+            println!("Guardian Lock disabled (seq={}).", policy.seq);
+            Ok(())
+        }
+        GuardianLockCommand::Keygen => {
+            let (priv_b64, pub_b64) = generate_guardian_ed25519_keypair()?;
+            println!("Generated offline Ed25519 Guardian keypair.");
+            println!("  PUBLIC KEY (safe to record on protected PC):  {pub_b64}");
+            println!("  PRIVATE KEY (keep OFFLINE on helper device):  {priv_b64}");
+            Ok(())
+        }
+    }
+}
+
 fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {
     let cfg_dir = hearth_config_dir()?;
     let key_path = cfg_dir.join("selfdefense.key");
@@ -446,6 +562,15 @@ fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {
             helper_note,
             clear_helper_note,
         } => {
+            let guardian_pass = if existing.guardian_locked {
+                let pass = read_guardian_passphrase(
+                    "Policy is Guardian-locked. Enter Guardian passphrase to modify",
+                )?;
+                let _ = verify_guardian_passphrase_on_policy(&policy_path, &hmac_key, &pass)?;
+                Some(pass)
+            } else {
+                None
+            };
             let mut next = existing;
             next.seq = next.seq.saturating_add(1);
             next.rmm_policy = mode.into();
@@ -460,10 +585,21 @@ fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {
                 let clean = note.trim().to_string();
                 next.family_helper_note = if clean.is_empty() { None } else { Some(clean) };
             }
-            save_protected_policy(&policy_path, &next, &hmac_key)?;
+            if let Some(pass) = guardian_pass {
+                save_guardian_passphrase_policy(&policy_path, &next, &hmac_key, &pass)?;
+            } else {
+                save_protected_policy(&policy_path, &next, &hmac_key)?;
+            }
             println!(
-                "Saved HMAC-verified remote-control policy (mode={:?}, allowed={:?}, seq={}).",
-                next.rmm_policy, next.rmm_allowed_tools, next.seq
+                "Saved {} remote-control policy (mode={:?}, allowed={:?}, seq={}).",
+                if next.guardian_locked {
+                    "Guardian-locked"
+                } else {
+                    "HMAC-verified"
+                },
+                next.rmm_policy,
+                next.rmm_allowed_tools,
+                next.seq
             );
             Ok(())
         }
@@ -557,18 +693,18 @@ fn run_watch_loop(
     let cfg_dir = hearth_config_dir()?;
     let policy_path = cfg_dir.join("policy.json");
     let hmac_key = load_or_create_hmac_key(&cfg_dir.join("selfdefense.key"))?;
-    let mut active_policy = if policy_path.exists() {
-        match load_and_verify_policy(&policy_path, &hmac_key, 0) {
-            Ok(p) => p,
+    let (mut active_policy, mut guardian_anchor) = if policy_path.exists() {
+        match load_and_verify_policy_full(&policy_path, &hmac_key, 0, None) {
+            Ok(v) => (v.policy, v.guardian_anchor),
             Err(tamper) => {
                 eprintln!("[HEARTH SELF-DEFENSE] {} — {}", tamper.title, tamper.plain_summary);
-                ProtectionPolicy::default()
+                (ProtectionPolicy::default(), None)
             }
         }
     } else {
         let default_policy = ProtectionPolicy::default();
         let _ = save_protected_policy(&policy_path, &default_policy, &hmac_key);
-        default_policy
+        (default_policy, None)
     };
     let mut min_policy_seq = active_policy.seq;
     let run_dir = cfg_dir.join("run");
@@ -658,12 +794,20 @@ fn run_watch_loop(
                     canaries = healed;
                 }
             }
-            // Reload HMAC-verified policy (fail closed on tampering or rollback!)
+            // Reload HMAC + Guardian-verified policy (fail closed on tampering, rollback, or stripped Guardian Lock!)
             if policy_path.exists() {
-                match load_and_verify_policy(&policy_path, &hmac_key, min_policy_seq) {
-                    Ok(p) => {
-                        min_policy_seq = p.seq;
-                        active_policy = p;
+                match load_and_verify_policy_full(
+                    &policy_path,
+                    &hmac_key,
+                    min_policy_seq,
+                    guardian_anchor.as_deref(),
+                ) {
+                    Ok(v) => {
+                        min_policy_seq = v.policy.seq;
+                        if v.guardian_anchor.is_some() {
+                            guardian_anchor = v.guardian_anchor;
+                        }
+                        active_policy = v.policy;
                     }
                     Err(tamper) => {
                         eprintln!(
