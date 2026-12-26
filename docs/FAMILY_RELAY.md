@@ -28,41 +28,20 @@ hearth-desktop family status
 
 Or simply open `hearth-desktop` to see the calm **Family Status** section alongside your own protection pillars.
 
-## Self-Hosting the Stateless Relay (~35 Lines of Cloudflare Worker)
+## Deploying the Tirion Relay or Self-Hosting
 
-The relay stores only an opaque 32-hex `mailbox_id` and at most **16 KiB** of authenticated ciphertext with an automatic 7-day TTL. It has zero accounts, zero keys, and cannot read device names, OS versions, or alerts.
+The default relay (`https://hearth-relay.tirion.tools`) is used automatically whenever you run `hearth-desktop family init-share` without `--relay` or `--folder`, so users who cannot or do not want to self-host get zero-knowledge Family Status out of the box.
 
-```javascript
-// Cloudflare Worker with a KV namespace bound as `BOXES`
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const m = url.pathname.match(/^\/v1\/box\/([0-9a-f]{32})$/);
-    if (!m) return new Response("Not Found", { status: 404 });
-    const key = m[1];
+The exact production Cloudflare Worker code lives in `relay/worker.js` and `relay/wrangler.jsonc`. Anyone can deploy it to Cloudflare Workers in two commands:
 
-    if (request.method === "PUT") {
-      const buf = await request.arrayBuffer();
-      if (buf.byteLength === 0 || buf.byteLength > 16384) {
-        return new Response("Payload Too Large", { status: 413 });
-      }
-      await env.BOXES.put(key, buf, { expirationTtl: 604800 }); // 7 days
-      return new Response("OK", { status: 200 });
-    }
-
-    if (request.method === "GET") {
-      const val = await env.BOXES.get(key, { type: "arrayBuffer" });
-      if (!val) return new Response("Not Found", { status: 404 });
-      return new Response(val, {
-        status: 200,
-        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-      });
-    }
-
-    return new Response("Method Not Allowed", { status: 405 });
-  },
-};
+```bash
+cd relay
+npx wrangler kv namespace create BOXES
+# Paste the returned KV namespace id into relay/wrangler.jsonc
+npx wrangler deploy
 ```
+
+The relay stores only an opaque 32-hex `mailbox_id` and at most **16 KiB** of validated ciphertext envelope with an automatic 7-day TTL (`604,800` seconds). It has zero accounts, zero keys, zero IP logging, and cannot read device names, OS versions, or alerts.
 
 ## Privacy & Security Guarantees
 

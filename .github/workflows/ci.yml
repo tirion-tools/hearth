@@ -36,6 +36,7 @@ jobs:
           for f in browser-extension/*.js; do node --check "$f"; done
           node browser-extension/test-sentinel.mjs
           node browser-extension/test-wasm.mjs
+          node relay/test-worker.mjs
       - name: Verify Ubuntu .deb packaging script
         run: |
           set -euo pipefail

@@ -1,0 +1,24 @@
+// Cloudflare Worker config for the default Tirion Hearth zero-knowledge Family Status relay.
+//
+// Deploy once:
+//   cd relay
+//   npx wrangler kv namespace create BOXES
+//   # Paste the returned KV namespace id into `kv_namespaces[0].id` below
+//   npx wrangler deploy
+{
+  "name": "hearth-relay",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-26",
+  "routes": [
+    {
+      "pattern": "hearth-relay.tirion.tools",
+      "custom_domain": true
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "BOXES",
+      "id": "REPLACE_WITH_CLOUDFLARE_KV_NAMESPACE_ID"
+    }
+  ]
+}
