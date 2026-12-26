@@ -14,8 +14,7 @@
 
 pub mod family;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -407,21 +406,24 @@ pub fn generate_session_token() -> Result<String, String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
 }
 
-/// Hardened loopback-only HTTP server serving the calm Hearth Dashboard.
+/// Hardened loopback-only HTTP server powered by `tiny_http` serving the calm Hearth Dashboard.
 pub struct LoopbackServer {
-    listener: TcpListener,
+    server: tiny_http::Server,
     addr: SocketAddr,
     token: String,
 }
 
 impl LoopbackServer {
     pub fn bind() -> Result<Self, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind 127.0.0.1:0: {e}"))?;
-        let addr = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+        let server = tiny_http::Server::http("127.0.0.1:0")
+            .map_err(|e| format!("bind 127.0.0.1:0: {e}"))?;
+        let addr = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| "cannot resolve loopback socket addr".to_string())?;
         let token = generate_session_token()?;
         Ok(Self {
-            listener,
+            server,
             addr,
             token,
         })
@@ -441,19 +443,16 @@ impl LoopbackServer {
 
     /// Handle a single HTTP request (used by the serve loop and red-team security tests).
     pub fn handle_one(&self, snapshot: &DashboardSnapshot) -> Result<(), String> {
-        let (mut stream, _) = self.listener.accept().map_err(|e| e.to_string())?;
-        handle_client(&mut stream, self.addr.port(), &self.token, snapshot);
+        let req = self.server.recv().map_err(|e| e.to_string())?;
+        handle_request(req, self.addr.port(), &self.token, snapshot);
         Ok(())
     }
 
     /// Serve requests forever, refreshing the snapshot on `/api/rescan`.
     pub fn serve_forever(&self, initial: DashboardSnapshot) -> Result<(), String> {
         let mut current = initial;
-        for incoming in self.listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                continue;
-            };
-            if handle_client(&mut stream, self.addr.port(), &self.token, &current) {
+        for req in self.server.incoming_requests() {
+            if handle_request(req, self.addr.port(), &self.token, &current) {
                 current = collect_snapshot(true);
             }
         }
@@ -462,59 +461,33 @@ impl LoopbackServer {
 }
 
 /// Returns `true` if the client triggered an authenticated `/api/rescan`.
-fn handle_client(
-    stream: &mut TcpStream,
+fn handle_request(
+    req: tiny_http::Request,
     expected_port: u16,
     expected_token: &str,
     snapshot: &DashboardSnapshot,
 ) -> bool {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
-        return false;
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
-    let Some(req_line) = lines.next() else {
-        return false;
-    };
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        write_response(stream, "400 Bad Request", "text/plain", b"Bad Request");
-        return false;
-    }
-    let method = parts[0];
-    let path = parts[1];
+    let method = req.method().as_str();
+    let path = req.url();
 
     let mut host_hdr = "";
     let mut origin_hdr: Option<&str> = None;
     let mut auth_hdr: Option<&str> = None;
 
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if kl == "host" {
-                host_hdr = val;
-            } else if kl == "origin" {
-                origin_hdr = Some(val);
-            } else if kl == "authorization" {
-                auth_hdr = Some(val);
-            }
+    for h in req.headers() {
+        if h.field.equiv("Host") {
+            host_hdr = h.value.as_str().trim();
+        } else if h.field.equiv("Origin") {
+            origin_hdr = Some(h.value.as_str().trim());
+        } else if h.field.equiv("Authorization") {
+            auth_hdr = Some(h.value.as_str().trim());
         }
     }
 
     // Strict DNS-rebinding defense: Host MUST be exact `127.0.0.1:<port>`
     let expected_host = format!("127.0.0.1:{expected_port}");
     if host_hdr != expected_host {
-        write_response(stream, "403 Forbidden", "text/plain", b"Forbidden Host");
+        respond(req, 403, "text/plain", b"Forbidden Host".to_vec());
         return false;
     }
 
@@ -522,13 +495,18 @@ fn handle_client(
     let expected_origin = format!("http://127.0.0.1:{expected_port}");
     if let Some(orig) = origin_hdr {
         if orig != expected_origin {
-            write_response(stream, "403 Forbidden", "text/plain", b"Forbidden Origin");
+            respond(req, 403, "text/plain", b"Forbidden Origin".to_vec());
             return false;
         }
     }
 
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
-        write_response(stream, "200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.as_bytes());
+        respond(
+            req,
+            200,
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML.as_bytes().to_vec(),
+        );
         return false;
     }
 
@@ -538,13 +516,18 @@ fn handle_client(
         .is_some_and(|tok| bool::from(tok.as_bytes().ct_eq(expected_token.as_bytes())));
 
     if !authorized {
-        write_response(stream, "401 Unauthorized", "application/json", br#"{"error":"unauthorized"}"#);
+        respond(
+            req,
+            401,
+            "application/json",
+            br#"{"error":"unauthorized"}"#.to_vec(),
+        );
         return false;
     }
 
     if method == "GET" && path == "/api/status" {
         let body = serde_json::to_vec(snapshot).unwrap_or_else(|_| b"{}".to_vec());
-        write_response(stream, "200 OK", "application/json", &body);
+        respond(req, 200, "application/json", body);
         return false;
     }
 
@@ -552,37 +535,47 @@ fn handle_client(
         let refreshed = collect_snapshot(true);
         let _ = publish_family_status_if_configured(&refreshed);
         let body = serde_json::to_vec(&refreshed).unwrap_or_else(|_| b"{}".to_vec());
-        write_response(stream, "200 OK", "application/json", &body);
+        respond(req, 200, "application/json", body);
         return true;
     }
 
-    write_response(stream, "404 Not Found", "text/plain", b"Not Found");
+    respond(req, 404, "text/plain", b"Not Found".to_vec());
     false
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    let header = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
+fn respond(req: tiny_http::Request, status: u16, content_type: &str, body: Vec<u8>) {
+    let mut resp = tiny_http::Response::from_data(body).with_status_code(status);
+    let headers: &[(&str, &str)] = &[
+        ("Content-Type", content_type),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+        ),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Cache-Control", "no-store"),
+        ("Connection", "close"),
+    ];
+    for (k, v) in headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp.add_header(h);
+        }
+    }
+    let _ = req.respond(resp);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     use super::*;
 
     fn raw_http(addr: SocketAddr, req: &str) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(req.as_bytes()).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let req_close = req.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+        s.write_all(req_close.as_bytes()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         out

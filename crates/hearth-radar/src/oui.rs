@@ -1,8 +1,66 @@
-//! Compact embedded IEEE OUI (first 3 MAC octets) lookup table for common consumer
-//! routers, ISP gateways, Apple/mobile devices, NAS boxes, smart TVs, appliances
-//! (dishwashers, thermostats, vacuums), IP cameras, baby monitors, printers, and IoT.
+//! Full embedded official IEEE OUI (40,000+ hardware vendor) lookup table.
+//!
+//! Compiled from `https://standards-oui.ieee.org/oui/oui.csv` via `scripts/update_oui_db.py`
+//! into `data/oui.tsv.gz` (~385 KiB gzipped), decompressed lazily once into a `OnceLock`
+//! with O(log n) binary search and friendly consumer-brand overrides for obscure OEM legal names.
 
-/// Look up a consumer hardware vendor from a MAC address string (`"aa:bb:cc:dd:ee:ff"` or
+use std::io::Read;
+use std::sync::OnceLock;
+
+use flate2::read::GzDecoder;
+
+const OUI_TSV_GZ: &[u8] = include_bytes!("../data/oui.tsv.gz");
+
+struct OuiDb {
+    text: String,
+    /// Sorted `(6-byte uppercase hex prefix, start_byte_offset, end_byte_offset)` into `text`.
+    index: Vec<([u8; 6], usize, usize)>,
+}
+
+static OUI_DB: OnceLock<OuiDb> = OnceLock::new();
+
+fn load_oui_db() -> &'static OuiDb {
+    OUI_DB.get_or_init(|| {
+        let mut dec = GzDecoder::new(OUI_TSV_GZ);
+        let mut text = String::with_capacity(1_300_000);
+        let _ = dec.read_to_string(&mut text);
+
+        let mut index = Vec::with_capacity(42_000);
+        let mut offset = 0usize;
+        for line in text.split('\n') {
+            let line_len = line.len();
+            if let Some(tab) = line.find('\t') {
+                if tab == 6 && line.as_bytes()[..6].iter().all(u8::is_ascii_hexdigit) {
+                    let mut prefix = [0u8; 6];
+                    prefix.copy_from_slice(&line.as_bytes()[..6]);
+                    let val_start = offset + tab + 1;
+                    let val_end = offset + line_len;
+                    if val_end > val_start {
+                        index.push((prefix, val_start, val_end));
+                    }
+                }
+            }
+            offset += line_len + 1;
+        }
+        OuiDb { text, index }
+    })
+}
+
+/// Friendly consumer-facing overrides where the official IEEE legal name hides the retail brand
+/// (e.g. Shenzhen Zhibotong -> Zbtlink, BSH Hausgeraete -> BSH / Bosch).
+const FRIENDLY_OVERRIDES: &[(&str, &str)] = &[
+    ("04D4C4", "ASUSTeK"),
+    ("2CAA8E", "Wyze Camera"),
+    ("446132", "Ecobee"),
+    ("547068", "VTech"),
+    ("54E019", "Ring"),
+    ("68A40E", "BSH / Bosch"),
+    ("78A351", "Zbtlink"),
+    ("88E712", "Whirlpool"),
+    ("F85E3C", "Zbtlink"),
+];
+
+/// Look up a hardware vendor from a MAC address string (`"aa:bb:cc:dd:ee:ff"` or
 /// `"AA-BB-CC-DD-EE-FF"`). Returns `None` for locally administered/randomized MACs or unknown OUIs.
 pub fn lookup_vendor(mac: &str) -> Option<&'static str> {
     let hex: String = mac
@@ -20,306 +78,37 @@ pub fn lookup_vendor(mac: &str) -> Option<&'static str> {
             return None;
         }
     }
-    OUI_TABLE
-        .binary_search_by_key(&hex.as_str(), |(prefix, _)| *prefix)
-        .ok()
-        .map(|idx| OUI_TABLE[idx].1)
-}
 
-/// Strictly sorted `(6-hex-char OUI, Vendor)` table for O(log n) lookup.
-const OUI_TABLE: &[(&str, &str)] = &[
-    ("000393", "Apple"),
-    ("0007D8", "Hitron"),
-    ("000C43", "Ralink / MediaTek Router"),
-    ("000D93", "Apple"),
-    ("000E58", "Sonos"),
-    ("000E8E", "SparkLAN"),
-    ("000F66", "Linksys"),
-    ("000FE7", "Lutron"),
-    ("001132", "Synology"),
-    ("00122A", "VTech"),
-    ("0014BF", "Linksys"),
-    ("00156D", "Ubiquiti"),
-    ("001788", "Philips Hue"),
-    ("0018E7", "Cameo / D-Link"),
-    ("001B11", "D-Link"),
-    ("001CF0", "D-Link"),
-    ("001D63", "Miele"),
-    ("001E58", "D-Link"),
-    ("00203D", "Honeywell Home"),
-    ("00226B", "Linksys"),
-    ("002401", "D-Link"),
-    ("0024B2", "Netgear"),
-    ("00258D", "Haier / GE Appliances"),
-    ("0026AB", "Epson"),
-    ("0026F2", "Netgear"),
-    ("002722", "Ubiquiti"),
-    ("004084", "Honeywell Home"),
-    ("0050F2", "Microsoft"),
-    ("008077", "Brother Printer"),
-    ("00BBC1", "Canon"),
-    ("00D02D", "Resideo / Honeywell"),
-    ("00E04C", "Realtek"),
-    ("04072E", "VTech"),
-    ("040E3C", "HP"),
-    ("0418D6", "Ubiquiti"),
-    ("04D4C4", "ASUSTeK"),
-    ("04E229", "Haier / GE Appliances"),
-    ("04E31A", "Sagemcom"),
-    ("080027", "VirtualBox"),
-    ("08606E", "ASUSTeK"),
-    ("0891A3", "Amazon"),
-    ("089E01", "QNAP"),
-    ("08EDED", "Dahua"),
-    ("08F01E", "eero"),
-    ("0C75D2", "Hikvision"),
-    ("0C8063", "TP-Link"),
-    ("0C9505", "Chamberlain / myQ"),
-    ("0CB771", "Arris"),
-    ("105932", "Roku"),
-    ("10BF48", "ASUSTeK"),
-    ("10D561", "Tuya Smart"),
-    ("10FEED", "TP-Link"),
-    ("143FA6", "Sony"),
-    ("14AEDB", "VTech"),
-    ("14CC20", "TP-Link"),
-    ("14DAE9", "ASUSTeK"),
-    ("18B430", "Nest / Google"),
-    ("18C23C", "Aqara"),
-    ("18D6C7", "TP-Link"),
-    ("18E829", "Ubiquiti"),
-    ("1C872C", "ASUSTeK"),
-    ("1C90FF", "Tuya Smart"),
-    ("201742", "LG Electronics"),
-    ("20CF30", "ASUSTeK"),
-    ("240935", "Samsung"),
-    ("2428FD", "Hikvision"),
-    ("244845", "Hikvision"),
-    ("244BFE", "ASUSTeK"),
-    ("245EBE", "QNAP"),
-    ("24A43C", "Ubiquiti"),
-    ("283B82", "D-Link"),
-    ("2873F6", "Amazon"),
-    ("28EC22", "eero"),
-    ("2C56DC", "ASUSTeK"),
-    ("2C9E00", "Sony"),
-    ("2CAA8E", "Wyze Camera"),
-    ("303422", "eero"),
-    ("305A3A", "ASUSTeK"),
-    ("3085A9", "ASUSTeK"),
-    ("30918F", "Technicolor"),
-    ("30B5C2", "TP-Link"),
-    ("3429EF", "Haier / GE Appliances"),
-    ("343EA4", "Ring"),
-    ("345E08", "Roku"),
-    ("347E5C", "Sonos"),
-    ("3497F6", "ASUSTeK"),
-    ("381F8D", "Tuya Smart"),
-    ("38420B", "Sonos"),
-    ("388A06", "Samsung"),
-    ("38AD2B", "Hitron"),
-    ("38B4D3", "BSH / Bosch"),
-    ("38D547", "ASUSTeK"),
-    ("3C15C2", "Apple"),
-    ("3C846A", "TP-Link"),
-    ("40167E", "ASUSTeK"),
-    ("40B02F", "Miele"),
-    ("443E07", "Electrolux"),
-    ("446132", "Ecobee"),
-    ("446FF8", "Dyson"),
-    ("44D9E7", "Ubiquiti"),
-    ("482254", "TP-Link"),
-    ("48BCE1", "Samsung"),
-    ("48E1E9", "Meross"),
-    ("4C5E0C", "MikroTik"),
-    ("4CB9EA", "iRobot"),
-    ("4CEDFB", "ASUSTeK"),
-    ("501479", "iRobot"),
-    ("50465D", "ASUSTeK"),
-    ("50579C", "Epson"),
-    ("508140", "HP"),
-    ("50C7BF", "TP-Link"),
-    ("5404A6", "ASUSTeK"),
-    ("540853", "Haier / GE Appliances"),
-    ("542A1B", "Sonos"),
-    ("547068", "VTech"),
-    ("548C81", "Hikvision"),
-    ("54A050", "ASUSTeK"),
-    ("54E019", "Ring"),
-    ("54EF44", "Aqara"),
-    ("581DD8", "Sagemcom"),
-    ("58D9D5", "TP-Link"),
-    ("58FDB1", "LG Electronics"),
-    ("5C475E", "Ring"),
-    ("5C4979", "AVM Fritz!Box"),
-    ("5C60BA", "HP"),
-    ("5C625A", "Canon"),
-    ("5CA6E6", "TP-Link"),
-    ("5CF51A", "Dahua"),
-    ("60128B", "Canon"),
-    ("6045CB", "ASUSTeK"),
-    ("60A44C", "ASUSTeK"),
-    ("641666", "Nest / Google"),
-    ("641B2F", "Samsung"),
-    ("644ED7", "HP"),
-    ("645299", "Chamberlain / myQ"),
-    ("647002", "TP-Link"),
-    ("64C6D2", "Epson"),
-    ("64EB8C", "Epson"),
-    ("68A40E", "BSH / Bosch"),
-    ("68B6FC", "Hitron"),
-    ("68FF7B", "TP-Link"),
-    ("6C0C9A", "Amazon"),
-    ("6C1C71", "Dahua"),
-    ("6C3B6B", "MikroTik"),
-    ("6CB0CE", "Netgear"),
-    ("704D7B", "ASUSTeK"),
-    ("708BCD", "ASUSTeK"),
-    ("70EE50", "Netatmo"),
-    ("7438B7", "Canon"),
-    ("744CA1", "ASUSTeK"),
-    ("745D43", "BSH / Bosch"),
-    ("7483C2", "Ubiquiti"),
-    ("749BE8", "Hitron"),
-    ("74C929", "Dahua"),
-    ("74DA88", "TP-Link"),
-    ("7824AF", "ASUSTeK"),
-    ("7828CA", "Sonos"),
-    ("787689", "eero"),
-    ("788A20", "Ubiquiti"),
-    ("78A351", "Zbtlink"),
-    ("78C881", "Sony"),
-    ("7C10C9", "ASUSTeK"),
-    ("7C2EBD", "Google"),
-    ("7C4D8F", "HP"),
-    ("7C8BCA", "TP-Link"),
-    ("7CF31B", "LG Electronics"),
-    ("802AA8", "Ubiquiti"),
-    ("8416F9", "TP-Link"),
-    ("842859", "Amazon"),
-    ("8470D7", "eero"),
-    ("84BA3B", "Canon"),
-    ("88D7F6", "ASUSTeK"),
-    ("88E712", "Whirlpool"),
-    ("8C8590", "Apple"),
-    ("8CE748", "Hikvision"),
-    ("90935A", "Arris"),
-    ("909F33", "EFM / ipTIME"),
-    ("90C792", "Arris"),
-    ("942770", "BSH / Bosch"),
-    ("9483C4", "GL.iNet"),
-    ("98DED0", "TP-Link"),
-    ("9C57BC", "eero"),
-    ("9C5C8E", "ASUSTeK"),
-    ("9C73B1", "Samsung"),
-    ("9C7613", "Ring"),
-    ("9C9726", "Technicolor"),
-    ("A036BC", "ASUSTeK"),
-    ("A04F85", "LG Electronics"),
-    ("A0B53C", "Technicolor"),
-    ("A0E7AE", "Arris"),
-    ("A0F3C1", "TP-Link"),
-    ("A42BB0", "TP-Link"),
-    ("A491B1", "Technicolor"),
-    ("A4975C", "VTech"),
-    ("A4D73C", "Epson"),
-    ("A85E45", "ASUSTeK"),
-    ("A8B57C", "Roku"),
-    ("AC122F", "Eufy / Anker"),
-    ("AC220B", "ASUSTeK"),
-    ("AC5AF0", "LG Electronics"),
-    ("AC800A", "Sony"),
-    ("AC84C6", "TP-Link"),
-    ("AC9E17", "ASUSTeK"),
-    ("ACD75B", "Sagemcom"),
-    ("B03795", "LG Electronics"),
-    ("B05B99", "Sagemcom"),
-    ("B06EBF", "ASUSTeK"),
-    ("B09575", "TP-Link"),
-    ("B0BE76", "TP-Link"),
-    ("B0E9FE", "SwitchBot"),
-    ("B0EE7B", "Roku"),
-    ("B0F530", "Hitron"),
-    ("B0FC88", "Sagemcom"),
-    ("B42E99", "ASUSTeK"),
-    ("B4FBE4", "Ubiquiti"),
-    ("B827EB", "Raspberry Pi"),
-    ("B869F4", "MikroTik"),
-    ("B8E937", "Sonos"),
-    ("BC5BD5", "Arris"),
-    ("BC5FF4", "ASRock"),
-    ("BCEE7B", "ASUSTeK"),
-    ("C025E9", "TP-Link"),
-    ("C05627", "Linksys"),
-    ("C468D0", "VTech"),
-    ("C4AD34", "MikroTik"),
-    ("C4E7AE", "Meross"),
-    ("C86000", "ASUSTeK"),
-    ("C8D778", "BSH / Bosch"),
-    ("C8FF77", "Dyson"),
-    ("CC00F1", "Sagemcom"),
-    ("CC2D21", "Tenda"),
-    ("CC2DE0", "MikroTik"),
-    ("CC6A10", "Chamberlain / myQ"),
-    ("CC8CBF", "Tuya Smart"),
-    ("D04D2C", "Roku"),
-    ("D0D003", "Samsung"),
-    ("D4351D", "Technicolor"),
-    ("D4389C", "Sony"),
-    ("D46C6D", "Arris"),
-    ("D46E0E", "TP-Link"),
-    ("D807B6", "TP-Link"),
-    ("D83134", "Roku"),
-    ("D850E6", "ASUSTeK"),
-    ("D8E23F", "Haier / GE Appliances"),
-    ("DC4F22", "Espressif IoT"),
-    ("DCA632", "Raspberry Pi"),
-    ("DCCD2F", "Epson"),
-    ("E02EFE", "Dahua"),
-    ("E03F49", "ASUSTeK"),
-    ("E063DA", "Ubiquiti"),
-    ("E0B9E5", "Technicolor"),
-    ("E0CB1D", "Amazon"),
-    ("E45F01", "Raspberry Pi"),
-    ("E848B8", "TP-Link"),
-    ("E89F80", "Linksys"),
-    ("E8EECC", "Eufy / Anker"),
-    ("EC086B", "TP-Link"),
-    ("EC71DB", "Reolink Camera"),
-    ("ECC89C", "Hikvision"),
-    ("F02F74", "ASUSTeK"),
-    ("F07959", "ASUSTeK"),
-    ("F09FC2", "Ubiquiti"),
-    ("F0F6C1", "Sonos"),
-    ("F46412", "Sony"),
-    ("F48139", "Canon"),
-    ("F49D8A", "Eufy / Anker"),
-    ("F4F26D", "TP-Link"),
-    ("F80DAC", "HP"),
-    ("F81A67", "TP-Link"),
-    ("F81D0F", "Hitron"),
-    ("F832E4", "ASUSTeK"),
-    ("F85E3C", "Zbtlink"),
-    ("FC3CD7", "Tuya Smart"),
-    ("FC5F49", "Dahua"),
-    ("FC671F", "Tuya Smart"),
-    ("FC7516", "D-Link"),
-    ("FC9C98", "Arlo"),
-    ("FCD749", "Amazon"),
-    ("FCECD9", "Ubiquiti"),
-];
+    if let Ok(idx) = FRIENDLY_OVERRIDES.binary_search_by_key(&hex.as_str(), |(p, _)| *p) {
+        return Some(FRIENDLY_OVERRIDES[idx].1);
+    }
+
+    let db = load_oui_db();
+    let mut key = [0u8; 6];
+    key.copy_from_slice(hex.as_bytes());
+    let idx = db.index.binary_search_by_key(&key, |(p, _, _)| *p).ok()?;
+    let (_, start, end) = db.index[idx];
+    db.text.get(start..end)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn oui_table_is_strictly_sorted_and_resolves_vendors() {
-        for w in OUI_TABLE.windows(2) {
-            assert!(w[0].0 < w[1].0, "OUI_TABLE out of order: {:?} >= {:?}", w[0], w[1]);
+    fn full_ieee_oui_table_is_loaded_and_resolves_vendors() {
+        let db = load_oui_db();
+        assert!(
+            db.index.len() > 35_000,
+            "expected full IEEE OUI table (>35k entries), got {}",
+            db.index.len()
+        );
+        for w in db.index.windows(2) {
+            assert!(w[0].0 < w[1].0, "IEEE OUI table must be strictly sorted");
         }
+
         assert_eq!(lookup_vendor("04:d4:c4:11:22:33"), Some("ASUSTeK"));
-        assert_eq!(lookup_vendor("00-11-32-aa-bb-cc"), Some("Synology"));
+        assert!(lookup_vendor("00-11-32-aa-bb-cc").unwrap_or("").contains("Synology"));
         assert_eq!(lookup_vendor("2c:aa:8e:00:01:02"), Some("Wyze Camera"));
         assert_eq!(lookup_vendor("68:a4:0e:11:22:33"), Some("BSH / Bosch"));
         assert_eq!(lookup_vendor("88:e7:12:44:55:66"), Some("Whirlpool"));
@@ -328,7 +117,10 @@ mod tests {
         assert_eq!(lookup_vendor("54:e0:19:de:ad:be"), Some("Ring"));
         assert_eq!(lookup_vendor("78:a3:51:00:11:22"), Some("Zbtlink"));
         assert_eq!(lookup_vendor("f8:5e:3c:33:44:55"), Some("Zbtlink"));
-        // Randomized locally-administered MAC (bit 1 set in 0x02) -> None
+        // Apple / Raspberry Pi from full IEEE DB (not in overrides!)
+        assert!(lookup_vendor("00:03:93:11:22:33").unwrap_or("").contains("Apple"));
+        assert!(lookup_vendor("b8:27:eb:11:22:33").unwrap_or("").contains("Raspberry Pi"));
+        // Randomized locally-administered MAC (0x02 bit set) -> None
         assert_eq!(lookup_vendor("02:d4:c4:11:22:33"), None);
     }
 }

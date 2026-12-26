@@ -38,7 +38,7 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
         ctx.update(&buf[..n]);
     }
     let digest = ctx.finish();
-    Ok(hex_encode(digest.as_ref()))
+    Ok(hex::encode(digest.as_ref()))
 }
 
 /// Compute the SHA-256 hex digest of the currently executing binary (`std::env::current_exe()`).
@@ -596,15 +596,6 @@ pub fn load_and_verify_policy(
     min_seq: u64,
 ) -> Result<ProtectionPolicy, TamperAlert> {
     load_and_verify_policy_full(policy_path, hmac_key, min_seq, None).map(|v| v.policy)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 #[cfg(unix)]

@@ -253,7 +253,7 @@ pub fn generate_share_credentials(
         .map_err(|_| "OS CSPRNG failed generating circle key".to_string())?;
 
     Ok(FamilyShareConfig {
-        device_id: hex_encode(&id_bytes),
+        device_id: hex::encode(id_bytes),
         device_name: clean_name.to_string(),
         helper_name: clean_helper.to_string(),
         circle_key_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes),
@@ -320,7 +320,7 @@ pub fn derive_mailbox_id(circle_key_b64: &str, device_id: &str) -> Result<String
     msg.extend_from_slice(b"hearth-family-mailbox-v1:");
     msg.extend_from_slice(device_id.as_bytes());
     let tag = hmac::sign(&key, &msg);
-    Ok(hex_encode(&tag.as_ref()[..16]))
+    Ok(hex::encode(&tag.as_ref()[..16]))
 }
 
 fn derive_aead_key(circle_key: &[u8; 32], device_id: &str) -> Result<LessSafeKey, String> {
@@ -764,15 +764,6 @@ pub fn transport_label(t: &FamilyTransport) -> String {
     match t {
         FamilyTransport::Relay { base_url } => format!("Encrypted relay ({base_url})"),
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 #[cfg(test)]

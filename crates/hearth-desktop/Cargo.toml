@@ -14,9 +14,11 @@ hearth-intel = { path = "../hearth-intel" }
 hearth-radar = { path = "../hearth-radar" }
 hearth-selfdefense = { path = "../hearth-selfdefense" }
 hearth-vault = { path = "../hearth-vault" }
+hex = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = "2"
+tiny_http = "0.12"
 ureq = { workspace = true }
 url = { workspace = true }

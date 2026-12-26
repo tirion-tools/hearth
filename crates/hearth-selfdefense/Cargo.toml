@@ -8,6 +8,7 @@ description = "Antivirus-grade process self-defense, anti-tamper config integrit
 
 [dependencies]
 base64 = { workspace = true }
+hex = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1024,133 +1024,33 @@ pub fn parse_tls_server_records(raw: &[u8]) -> TlsFossilInfo {
     info
 }
 
-/// Minimal bounds-checked DER X.509 certificate fossil inspector (zero `unsafe`, zero panics):
-/// detects MD5/SHA-1 signatures, RSA-1024 keys, and `notBefore` year.
+/// X.509 certificate fossil inspector powered by `x509-parser` (Rusticata):
+/// detects MD5/SHA-1 signatures, RSA <= 1024-bit keys, and `notBefore` year.
 pub fn parse_x509_cert_fossils(der: &[u8]) -> TlsFossilInfo {
     let mut info = TlsFossilInfo::default();
-    let Some((0x30, cert_seq, _)) = read_der_tlv(der) else {
-        return info;
-    };
-    let Some((0x30, tbs, _)) = read_der_tlv(cert_seq) else {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
         return info;
     };
 
-    let mut cur = tbs;
-    // Optional [0] EXPLICIT version
-    if let Some((0xA0, _, rest)) = read_der_tlv(cur) {
-        cur = rest;
+    let sig_oid = cert.signature_algorithm.algorithm.to_id_string();
+    if sig_oid == "1.2.840.113549.1.1.4" {
+        push_unique_signal(&mut info.legacy_signals, "cert_md5");
+    } else if sig_oid == "1.2.840.113549.1.1.5" || sig_oid == "1.2.840.10045.4.1" {
+        push_unique_signal(&mut info.legacy_signals, "cert_sha1");
     }
-    // serialNumber
-    let Some((_, _, rest)) = read_der_tlv(cur) else {
-        return info;
-    };
-    cur = rest;
-    // signature AlgorithmIdentifier SEQUENCE
-    let Some((0x30, sig_alg, rest)) = read_der_tlv(cur) else {
-        return info;
-    };
-    cur = rest;
-    if let Some((0x06, oid, _)) = read_der_tlv(sig_alg) {
-        // 1.2.840.113549.1.1.4 = md5WithRSAEncryption
-        if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04] {
-            push_unique_signal(&mut info.legacy_signals, "cert_md5");
-        }
-        // 1.2.840.113549.1.1.5 = sha1WithRSAEncryption, 1.2.840.10045.4.1 = ecdsa-with-SHA1
-        if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]
-            || oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]
-        {
-            push_unique_signal(&mut info.legacy_signals, "cert_sha1");
-        }
+
+    let yr = cert.validity().not_before.to_datetime().year();
+    if (1995..=2035).contains(&yr) {
+        info.cert_not_before_year = Some(yr as u16);
     }
-    // issuer
-    let Some((_, _, rest)) = read_der_tlv(cur) else {
-        return info;
-    };
-    cur = rest;
-    // validity SEQUENCE { notBefore, notAfter }
-    let Some((0x30, validity, rest)) = read_der_tlv(cur) else {
-        return info;
-    };
-    cur = rest;
-    if let Some((tag, nb_bytes, _)) = read_der_tlv(validity) {
-        info.cert_not_before_year = parse_asn1_time_year(tag, nb_bytes);
-    }
-    // subject
-    let Some((_, _, rest)) = read_der_tlv(cur) else {
-        return info;
-    };
-    cur = rest;
-    // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey BIT STRING }
-    if let Some((0x30, spki, _)) = read_der_tlv(cur) {
-        if let Some((0x30, alg_seq, spki_rest)) = read_der_tlv(spki) {
-            // 1.2.840.113549.1.1.1 = rsaEncryption
-            let is_rsa = read_der_tlv(alg_seq)
-                .is_some_and(|(t, oid, _)| {
-                    t == 0x06 && oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
-                });
-            if is_rsa {
-                if let Some((0x03, bit_str, _)) = read_der_tlv(spki_rest) {
-                    // First byte of BIT STRING is unused-bits count (must be 0)
-                    if bit_str.len() > 2 && bit_str[0] == 0 {
-                        if let Some((0x30, rsa_pub, _)) = read_der_tlv(&bit_str[1..]) {
-                            if let Some((0x02, modulus, _)) = read_der_tlv(rsa_pub) {
-                                let trimmed = modulus.strip_prefix(&[0x00]).unwrap_or(modulus);
-                                if !trimmed.is_empty() && trimmed.len() <= 128 {
-                                    push_unique_signal(&mut info.legacy_signals, "cert_rsa_1024");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+
+    if let Ok(x509_parser::public_key::PublicKey::RSA(rsa)) = cert.public_key().parsed() {
+        if rsa.key_size() > 0 && rsa.key_size() <= 1024 {
+            push_unique_signal(&mut info.legacy_signals, "cert_rsa_1024");
         }
     }
 
     info
-}
-
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    if input.len() < 2 {
-        return None;
-    }
-    let tag = input[0];
-    let first_len = input[1];
-    let (len, header_len) = if (first_len & 0x80) == 0 {
-        (first_len as usize, 2usize)
-    } else {
-        let count = (first_len & 0x7F) as usize;
-        if count == 0 || count > 3 || 2 + count > input.len() {
-            return None;
-        }
-        let mut l = 0usize;
-        for &b in &input[2..2 + count] {
-            l = (l << 8) | (b as usize);
-        }
-        (l, 2 + count)
-    };
-    let end = header_len.checked_add(len)?;
-    if end > input.len() {
-        return None;
-    }
-    Some((tag, &input[header_len..end], &input[end..]))
-}
-
-fn parse_asn1_time_year(tag: u8, bytes: &[u8]) -> Option<u16> {
-    let s = std::str::from_utf8(bytes).ok()?;
-    match tag {
-        // UTCTime: YYMMDD... (RFC 5280: >=50 -> 19xx, <50 -> 20xx)
-        0x17 if s.len() >= 6 => {
-            let yy: u16 = s[0..2].parse().ok()?;
-            let yr = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            (1995..=2035).contains(&yr).then_some(yr)
-        }
-        // GeneralizedTime: YYYYMMDD...
-        0x18 if s.len() >= 8 => {
-            let yr: u16 = s[0..4].parse().ok()?;
-            (1995..=2035).contains(&yr).then_some(yr)
-        }
-        _ => None,
-    }
 }
 
 // =========================================================================
@@ -1254,8 +1154,74 @@ pub struct UpnpRootDesc {
 }
 
 /// Extract friendlyName, manufacturer, modelName, modelNumber, firmwareVersion, and
-/// WANIPConnection/WANPPPConnection controlURL from UPnP device description XML.
+/// WANIPConnection/WANPPPConnection controlURL from UPnP device description XML using
+/// `roxmltree` (pure safe Rust, immune to XXE/billion-laughs entity bombs, handles namespaces).
 pub fn parse_upnp_root_desc(xml: &str) -> UpnpRootDesc {
+    let xml_body = xml
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(xml)
+        .trim();
+
+    if let Ok(doc) = roxmltree::Document::parse(xml_body) {
+        let find_text = |name: &str| -> Option<String> {
+            doc.descendants()
+                .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect())
+        };
+
+        let friendly_name = find_text("friendlyName");
+        let manufacturer = find_text("manufacturer");
+        let model_number = find_text("modelNumber");
+        let model_name = find_text("modelName")
+            .or_else(|| model_number.clone())
+            .or_else(|| friendly_name.clone());
+        let firmware_version = find_text("firmwareVersion")
+            .or_else(|| find_text("softwareVersion"))
+            .or_else(|| find_text("swVersion"));
+
+        let mut wan_control = None;
+        for svc in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("service"))
+        {
+            let svc_type = svc
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("serviceType"))
+                .and_then(|c| c.text())
+                .map(str::trim);
+            let ctrl_url = svc
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("controlURL"))
+                .and_then(|c| c.text())
+                .map(str::trim);
+            if let (Some(st), Some(cu)) = (svc_type, ctrl_url) {
+                if st.contains("WANIPConnection") || st.contains("WANPPPConnection") {
+                    let clean_path = if cu.starts_with('/') {
+                        cu.to_string()
+                    } else {
+                        format!("/{cu}")
+                    };
+                    wan_control = Some((clean_path, st.to_string()));
+                    break;
+                }
+            }
+        }
+
+        return UpnpRootDesc {
+            friendly_name,
+            manufacturer,
+            model_name,
+            model_number,
+            firmware_version,
+            wan_control,
+        };
+    }
+
+    // Fallback for malformed XML emitted by ancient embedded routers.
     let friendly_name = extract_html_tag(xml, "friendlyName");
     let manufacturer = extract_html_tag(xml, "manufacturer");
     let model_number = extract_html_tag(xml, "modelNumber");
@@ -1265,31 +1231,13 @@ pub fn parse_upnp_root_desc(xml: &str) -> UpnpRootDesc {
     let firmware_version = extract_html_tag(xml, "firmwareVersion")
         .or_else(|| extract_html_tag(xml, "softwareVersion"))
         .or_else(|| extract_html_tag(xml, "swVersion"));
-
-    let mut wan_control = None;
-    for chunk in xml.split("<service>") {
-        let svc_type = extract_html_tag(chunk, "serviceType");
-        let ctrl_url = extract_html_tag(chunk, "controlURL");
-        if let (Some(st), Some(cu)) = (svc_type, ctrl_url) {
-            if st.contains("WANIPConnection") || st.contains("WANPPPConnection") {
-                let clean_path = if cu.starts_with('/') {
-                    cu
-                } else {
-                    format!("/{cu}")
-                };
-                wan_control = Some((clean_path, st));
-                break;
-            }
-        }
-    }
-
     UpnpRootDesc {
         friendly_name,
         manufacturer,
         model_name,
         model_number,
         firmware_version,
-        wan_control,
+        wan_control: None,
     }
 }
 
@@ -1370,8 +1318,40 @@ fn query_upnp_port_mappings(
     out
 }
 
-/// Parse one `GetGenericPortMappingEntryResponse` SOAP XML body.
+/// Parse one `GetGenericPortMappingEntryResponse` SOAP XML body using `roxmltree`.
 pub fn parse_upnp_port_mapping_xml(xml: &str) -> Option<UpnpPortForward> {
+    let xml_body = xml
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(xml)
+        .trim();
+
+    if let Ok(doc) = roxmltree::Document::parse(xml_body) {
+        let find_text = |name: &str| -> Option<String> {
+            doc.descendants()
+                .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect())
+        };
+        let ext_port: u16 = find_text("NewExternalPort")?.parse().ok()?;
+        let int_port: u16 = find_text("NewInternalPort")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(ext_port);
+        let protocol = find_text("NewProtocol").unwrap_or_else(|| "TCP".to_string());
+        let internal_client =
+            find_text("NewInternalClient").unwrap_or_else(|| "unknown".to_string());
+        let description = find_text("NewPortMappingDescription").unwrap_or_default();
+        return Some(UpnpPortForward {
+            external_port: ext_port,
+            internal_port: int_port,
+            protocol,
+            internal_client,
+            description,
+        });
+    }
+
     let ext_port: u16 = extract_html_tag(xml, "NewExternalPort")?.parse().ok()?;
     let int_port: u16 = extract_html_tag(xml, "NewInternalPort")
         .and_then(|s| s.parse().ok())

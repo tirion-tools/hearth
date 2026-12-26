@@ -1,13 +1,15 @@
 //! Process-attributed endpoint egress observer ("Endpoint BeeEye without router access").
 //!
-//! Works unprivileged on both Linux (pure-Rust `procfs`) and Windows (`GetExtendedTcpTable`),
-//! mapping live outbound internet TCP connections to their exact owning PID and canonical
-//! executable path without any custom kernel driver or TLS MITM.
+//! Powered by `netstat2` across Linux, Windows, and macOS (native OS socket tables, zero
+//! kernel driver, zero TLS MITM, zero `unsafe` in Hearth).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 
+use netstat2::{
+    AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState, get_sockets_info,
+};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -55,11 +57,8 @@ pub fn is_telegram_drop_channel_ip(ip: IpAddr) -> bool {
         return false;
     };
     let o = v4.octets();
-    // 149.154.160.0/20 (149.154.160.0 - 149.154.175.255)
     let in_149 = o[0] == 149 && o[1] == 154 && (160..=175).contains(&o[2]);
-    // 91.108.4.0/22 (91.108.4.0 - 91.108.7.255)
     let in_91_4 = o[0] == 91 && o[1] == 108 && (4..=7).contains(&o[2]);
-    // 91.108.56.0/22 (91.108.56.0 - 91.108.59.255)
     let in_91_56 = o[0] == 91 && o[1] == 108 && (56..=59).contains(&o[2]);
     in_149 || in_91_4 || in_91_56
 }
@@ -112,35 +111,51 @@ pub fn snapshot_processes() -> HashMap<u32, ProcessIdentity> {
     map
 }
 
-/// List currently active outbound internet TCP connections with process attribution.
+/// List currently active outbound internet TCP connections with process attribution
+/// across Linux, Windows, and macOS via `netstat2`.
 pub fn list_outbound_connections() -> Vec<OutboundConnection> {
     let procs = snapshot_processes();
+    let af = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
+    let Ok(sockets) = get_sockets_info(af, ProtocolFlags::TCP) else {
+        return Vec::new();
+    };
 
-    #[cfg(target_os = "linux")]
-    {
-        list_linux_outbound_connections(&procs)
+    let mut out = Vec::new();
+    for si in sockets {
+        let ProtocolSocketInfo::Tcp(tcp) = si.protocol_socket_info else {
+            continue;
+        };
+        if !matches!(tcp.state, TcpState::Established | TcpState::SynSent) {
+            continue;
+        }
+        if !is_public_internet_ip(tcp.remote_addr) {
+            continue;
+        }
+        for pid in si.associated_pids {
+            let proc_info = procs.get(&pid).cloned().unwrap_or(ProcessIdentity {
+                pid,
+                ppid: None,
+                name: "unknown".to_string(),
+                exe_path: None,
+                cmdline: Vec::new(),
+            });
+            out.push(OutboundConnection {
+                pid,
+                process: proc_info,
+                remote_ip: tcp.remote_addr,
+                remote_port: tcp.remote_port,
+                local_port: tcp.local_port,
+            });
+        }
     }
-
-    #[cfg(windows)]
-    {
-        list_windows_outbound_connections(&procs)
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        list_macos_outbound_connections(&procs)
-    }
-
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = procs;
-        Vec::new()
-    }
+    out
 }
 
 /// On Linux, scan `/proc/<pid>/fd` for processes owned by the current user that currently hold
 /// an open file descriptor pointing to any path in `watched_paths`.
-pub fn find_processes_holding_paths(watched_paths: &[std::path::PathBuf]) -> Vec<(ProcessIdentity, std::path::PathBuf)> {
+pub fn find_processes_holding_paths(
+    watched_paths: &[std::path::PathBuf],
+) -> Vec<(ProcessIdentity, std::path::PathBuf)> {
     #[cfg(target_os = "linux")]
     {
         let canon_targets: HashMap<std::path::PathBuf, std::path::PathBuf> = watched_paths
@@ -172,16 +187,23 @@ pub fn find_processes_holding_paths(watched_paths: &[std::path::PathBuf]) -> Vec
                         matched_path = Some(orig.clone());
                         break;
                     }
+                    if let Ok(canon_fd) = std::fs::canonicalize(&p) {
+                        if let Some(orig) = canon_targets.get(&canon_fd) {
+                            matched_path = Some(orig.clone());
+                            break;
+                        }
+                    }
                 }
             }
-            if let Some(path) = matched_path {
-                let exe = entry.exe().ok().map(|e| e.to_string_lossy().to_string());
+            if let Some(orig_path) = matched_path {
+                let exe = entry.exe().ok().map(|p| p.to_string_lossy().to_string());
+                let stat = entry.stat().ok();
+                let name = stat
+                    .as_ref()
+                    .map(|s| s.comm.clone())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let ppid = stat.map(|s| s.ppid as u32);
                 let cmdline = entry.cmdline().unwrap_or_default();
-                let name = entry
-                    .stat()
-                    .map(|s| s.comm)
-                    .unwrap_or_else(|_| "unknown".to_string());
-                let ppid = entry.stat().ok().map(|s| s.ppid as u32);
                 hits.push((
                     ProcessIdentity {
                         pid,
@@ -190,7 +212,7 @@ pub fn find_processes_holding_paths(watched_paths: &[std::path::PathBuf]) -> Vec
                         exe_path: exe,
                         cmdline,
                     },
-                    path,
+                    orig_path,
                 ));
             }
         }
@@ -202,220 +224,6 @@ pub fn find_processes_holding_paths(watched_paths: &[std::path::PathBuf]) -> Vec
         let _ = watched_paths;
         Vec::new()
     }
-}
-
-#[cfg(target_os = "linux")]
-fn list_linux_outbound_connections(procs: &HashMap<u32, ProcessIdentity>) -> Vec<OutboundConnection> {
-    use procfs::net::{TcpState, tcp, tcp6};
-
-    // Map socket inode -> owning PID across accessible `/proc/<pid>/fd` entries.
-    let mut inode_to_pid: HashMap<u64, u32> = HashMap::new();
-    if let Ok(all) = procfs::process::all_processes() {
-        for entry in all.flatten() {
-            let pid = entry.pid as u32;
-            if let Ok(fds) = entry.fd() {
-                for fd in fds.flatten() {
-                    if let procfs::process::FDTarget::Socket(inode) = fd.target {
-                        inode_to_pid.insert(inode, pid);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let collect = |entries: Vec<procfs::net::TcpNetEntry>, out: &mut Vec<OutboundConnection>| {
-        for e in entries {
-            if !matches!(e.state, TcpState::Established | TcpState::SynSent) {
-                continue;
-            }
-            let remote_ip = e.remote_address.ip();
-            if !is_public_internet_ip(remote_ip) {
-                continue;
-            }
-            let Some(&pid) = inode_to_pid.get(&e.inode) else {
-                continue;
-            };
-            let proc_info = procs.get(&pid).cloned().unwrap_or(ProcessIdentity {
-                pid,
-                ppid: None,
-                name: "unknown".to_string(),
-                exe_path: None,
-                cmdline: Vec::new(),
-            });
-            out.push(OutboundConnection {
-                pid,
-                process: proc_info,
-                remote_ip,
-                remote_port: e.remote_address.port(),
-                local_port: e.local_address.port(),
-            });
-        }
-    };
-
-    if let Ok(v4) = tcp() {
-        collect(v4, &mut out);
-    }
-    if let Ok(v6) = tcp6() {
-        collect(v6, &mut out);
-    }
-    out
-}
-
-#[cfg(windows)]
-fn list_windows_outbound_connections(
-    procs: &HashMap<u32, ProcessIdentity>,
-) -> Vec<OutboundConnection> {
-    use windows_sys::Win32::Foundation::NO_ERROR;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_SYN_SENT, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-    };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-
-    let mut size: u32 = 0;
-    // First call queries required buffer size.
-    unsafe {
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-    }
-    if size == 0 || size > 16 * 1024 * 1024 {
-        return Vec::new();
-    }
-
-    let mut buf = vec![0u8; size as usize];
-    let rc = unsafe {
-        GetExtendedTcpTable(
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        )
-    };
-    if rc != NO_ERROR {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-    let count = unsafe { (*table_ptr).dwNumEntries } as usize;
-    let first_row = unsafe { std::ptr::addr_of!((*table_ptr).table[0]) };
-
-    for i in 0..count {
-        let row: MIB_TCPROW_OWNER_PID = unsafe { first_row.add(i).read_unaligned() };
-        let state = row.dwState as i32;
-        if state != MIB_TCP_STATE_ESTAB && state != MIB_TCP_STATE_SYN_SENT {
-            continue;
-        }
-        let remote_ip = IpAddr::V4(std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()));
-        if !is_public_internet_ip(remote_ip) {
-            continue;
-        }
-        let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-        let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-        let pid = row.dwOwningPid;
-        let proc_info = procs.get(&pid).cloned().unwrap_or(ProcessIdentity {
-            pid,
-            ppid: None,
-            name: "unknown".to_string(),
-            exe_path: None,
-            cmdline: Vec::new(),
-        });
-        out.push(OutboundConnection {
-            pid,
-            process: proc_info,
-            remote_ip,
-            remote_port,
-            local_port,
-        });
-    }
-    out
-}
-
-/// Parse `lsof -nP -iTCP -sTCP:ESTABLISHED -F pn` output into process-attributed public
-/// outbound connections (used on macOS without requiring root).
-pub fn parse_lsof_tcp_output(
-    raw: &str,
-    procs: &HashMap<u32, ProcessIdentity>,
-) -> Vec<OutboundConnection> {
-    let mut out = Vec::new();
-    let mut cur_pid: Option<u32> = None;
-    for line in raw.lines() {
-        if let Some(pid_str) = line.strip_prefix('p') {
-            cur_pid = pid_str.trim().parse::<u32>().ok();
-        } else if let Some(name_str) = line.strip_prefix('n') {
-            let Some(pid) = cur_pid else {
-                continue;
-            };
-            let Some((local_part, remote_part)) = name_str.split_once("->") else {
-                continue;
-            };
-            let Some((_, local_port)) = parse_host_port(local_part) else {
-                continue;
-            };
-            let Some((remote_ip, remote_port)) = parse_host_port(remote_part) else {
-                continue;
-            };
-            if !is_public_internet_ip(remote_ip) {
-                continue;
-            }
-            let proc_info = procs.get(&pid).cloned().unwrap_or(ProcessIdentity {
-                pid,
-                ppid: None,
-                name: "unknown".to_string(),
-                exe_path: None,
-                cmdline: Vec::new(),
-            });
-            out.push(OutboundConnection {
-                pid,
-                process: proc_info,
-                remote_ip,
-                remote_port,
-                local_port,
-            });
-        }
-    }
-    out
-}
-
-fn parse_host_port(s: &str) -> Option<(IpAddr, u16)> {
-    let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let (ip_str, port_str) = rest.split_once("]:")?;
-        let ip: IpAddr = ip_str.parse().ok()?;
-        let port: u16 = port_str.parse().ok()?;
-        Some((ip, port))
-    } else {
-        let (ip_str, port_str) = trimmed.rsplit_once(':')?;
-        let ip: IpAddr = ip_str.parse().ok()?;
-        let port: u16 = port_str.parse().ok()?;
-        Some((ip, port))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn list_macos_outbound_connections(
-    procs: &HashMap<u32, ProcessIdentity>,
-) -> Vec<OutboundConnection> {
-    let Ok(output) = std::process::Command::new("lsof")
-        .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    parse_lsof_tcp_output(&raw, procs)
 }
 
 #[cfg(test)]
@@ -434,26 +242,5 @@ mod tests {
         assert!(is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(149, 154, 167, 220))));
         assert!(is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(91, 108, 4, 5))));
         assert!(!is_telegram_drop_channel_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-    }
-
-    #[test]
-    fn parses_macos_lsof_outbound_tcp_connections() {
-        let mut procs = HashMap::new();
-        procs.insert(
-            4242,
-            ProcessIdentity {
-                pid: 4242,
-                ppid: Some(1),
-                name: "stealer".to_string(),
-                exe_path: Some("/tmp/stealer".to_string()),
-                cmdline: vec![],
-            },
-        );
-        let sample = "p4242\nf12\nn192.168.1.20:51234->149.154.167.220:443\nn127.0.0.1:50000->127.0.0.1:8080\n";
-        let conns = parse_lsof_tcp_output(sample, &procs);
-        assert_eq!(conns.len(), 1);
-        assert_eq!(conns[0].pid, 4242);
-        assert_eq!(conns[0].remote_port, 443);
-        assert!(is_telegram_drop_channel_ip(conns[0].remote_ip));
     }
 }

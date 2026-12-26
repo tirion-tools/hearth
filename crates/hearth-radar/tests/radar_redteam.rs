@@ -288,10 +288,12 @@ fn redteam_fossil_parsers_detect_2008_routers_tls_ssh_smbv1_and_zbtlink() {
     validity_body.extend_from_slice(&der_tlv(0x17, b"190512000000Z"));
     let validity = der_tlv(0x30, &validity_body);
     let subject = der_tlv(0x30, &[]);
-    // RSA-1024 SubjectPublicKeyInfo (128-byte modulus)
+    // RSA-1024 SubjectPublicKeyInfo (128-byte positive unsigned modulus -> leading 0x00 in DER INTEGER)
     let rsa_oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]);
     let spki_alg = der_tlv(0x30, &rsa_oid);
-    let mut rsa_pub_body = der_tlv(0x02, &[0xAB; 128]);
+    let mut mod_bytes = vec![0x00];
+    mod_bytes.extend_from_slice(&[0xAB; 128]);
+    let mut rsa_pub_body = der_tlv(0x02, &mod_bytes);
     rsa_pub_body.extend_from_slice(&der_tlv(0x02, &[0x01, 0x00, 0x01]));
     let mut bit_val = vec![0x00]; // 0 unused bits
     bit_val.extend_from_slice(&der_tlv(0x30, &rsa_pub_body));
@@ -306,7 +308,10 @@ fn redteam_fossil_parsers_detect_2008_routers_tls_ssh_smbv1_and_zbtlink() {
     tbs_body.extend_from_slice(&validity);
     tbs_body.extend_from_slice(&subject);
     tbs_body.extend_from_slice(&spki);
-    let cert_der = der_tlv(0x30, &der_tlv(0x30, &tbs_body));
+    let mut cert_body = der_tlv(0x30, &tbs_body);
+    cert_body.extend_from_slice(&sig_alg);
+    cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0x01, 0x02, 0x03]));
+    let cert_der = der_tlv(0x30, &cert_body);
 
     // Build TLS record containing ServerHello (TLS 1.0 = 0x0301) + Certificate
     let sh_body = [0x03, 0x01, 0x00, 0x00];
