@@ -187,6 +187,7 @@ const OUI_TABLE: &[(&str, &str)] = &[
     ("7828CA", "Sonos"),
     ("787689", "eero"),
     ("788A20", "Ubiquiti"),
+    ("78A351", "Zbtlink"),
     ("78C881", "Sony"),
     ("7C10C9", "ASUSTeK"),
     ("7C2EBD", "Google"),
@@ -298,6 +299,7 @@ const OUI_TABLE: &[(&str, &str)] = &[
     ("F81A67", "TP-Link"),
     ("F81D0F", "Hitron"),
     ("F832E4", "ASUSTeK"),
+    ("F85E3C", "Zbtlink"),
     ("FC3CD7", "Tuya Smart"),
     ("FC5F49", "Dahua"),
     ("FC671F", "Tuya Smart"),
@@ -324,6 +326,8 @@ mod tests {
         assert_eq!(lookup_vendor("54:70:68:aa:bb:cc"), Some("VTech"));
         assert_eq!(lookup_vendor("44:61:32:01:02:03"), Some("Ecobee"));
         assert_eq!(lookup_vendor("54:e0:19:de:ad:be"), Some("Ring"));
+        assert_eq!(lookup_vendor("78:a3:51:00:11:22"), Some("Zbtlink"));
+        assert_eq!(lookup_vendor("f8:5e:3c:33:44:55"), Some("Zbtlink"));
         // Randomized locally-administered MAC (bit 1 set in 0x02) -> None
         assert_eq!(lookup_vendor("02:d4:c4:11:22:33"), None);
     }

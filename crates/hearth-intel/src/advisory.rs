@@ -69,6 +69,17 @@ pub struct DeviceFingerprint {
     pub model: Option<String>,
     #[serde(default)]
     pub firmware_version: Option<String>,
+    /// Estimated firmware/software build year from HTTP `Last-Modified`, HTML copyright, or TLS cert.
+    #[serde(default)]
+    pub firmware_build_year: Option<u16>,
+    /// Embedded Linux kernel version observed in UPnP/SSDP or HTTP banners (e.g. `"2.6.36"`).
+    #[serde(default)]
+    pub kernel_version: Option<String>,
+    /// Legacy cryptographic, protocol, or Wi-Fi security fossil tags (`"tls_1_0"`, `"cert_sha1"`,
+    /// `"cert_rsa_1024"`, `"ssh_legacy_kex_only"`, `"smbv1"`, `"tr069"`, `"ftp"`, `"http_only_admin"`,
+    /// `"wifi_wep"`, `"wifi_wpa1"`, `"wifi_open"`).
+    #[serde(default)]
+    pub legacy_signals: Vec<String>,
     #[serde(default)]
     pub installed_apps: Vec<InstalledSoftware>,
     #[serde(default)]
@@ -107,6 +118,10 @@ pub enum AdvisoryMatch {
         model_contains: Option<String>,
         #[serde(default)]
         affected_firmware_below: Option<String>,
+        /// Optional OS families to skip (for example `["openwrt"]` when a user already replaced
+        /// compromised stock firmware with clean official OpenWrt).
+        #[serde(default)]
+        exclude_os_families: Vec<String>,
     },
 }
 
@@ -255,10 +270,12 @@ pub struct RadarFinding {
 /// AND the signed [`AdvisoryFeed`], returning findings sorted highest-urgency first.
 pub fn evaluate_devices(devices: &[DeviceFingerprint], feed: &AdvisoryFeed) -> Vec<RadarFinding> {
     let mut out = Vec::new();
+    let reference_year = (1970 + feed.created_unix / 31_557_600).max(2026) as u16;
 
     for dev in devices {
-        // 1. Pre-emptive zero-day posture checks (catches exposed attack surfaces before CVEs exist)
-        evaluate_device_posture(dev, &mut out);
+        // 1. Pre-emptive zero-day & fossil-age posture checks (catches exposed or abandoned devices
+        //    even when no CVE entry exists for that specific model)
+        evaluate_device_posture(dev, reference_year, &mut out);
 
         // 2. Signed advisory feed matching
         for adv in &feed.advisories {
@@ -291,8 +308,15 @@ pub fn evaluate_devices(devices: &[DeviceFingerprint], feed: &AdvisoryFeed) -> V
     out
 }
 
-/// Pre-emptive zero-day hygiene checks that require NO CVE to protect a home user.
-fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>) {
+/// Plain-English OpenWrt longevity recommendation shown when replacing an abandoned or backdoored router.
+const OPENWRT_REPLACEMENT_TIP: &str = "When replacing a router, look for an OpenWrt-compatible router or one that ships pre-flashed with OpenWrt (such as OpenWrt One or GL.iNet models). Many consumer router brands stop releasing security updates after 1 to 2 years, while OpenWrt keeps providing security updates for many years.";
+
+/// Pre-emptive zero-day hygiene & fossil-age checks that require NO CVE to protect a home user.
+fn evaluate_device_posture(
+    dev: &DeviceFingerprint,
+    reference_year: u16,
+    out: &mut Vec<RadarFinding>,
+) {
     // P1: Telnet open on any router, camera, or home gadget
     if let Some(svc) = dev
         .services
@@ -434,6 +458,233 @@ fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>)
             source_url: None,
         });
     }
+
+    // P5: Unsafe Wi-Fi encryption (WEP / WPA1-TKIP / Open Wi-Fi) observed on this computer
+    if dev.is_local_host {
+        let weak_wifi = dev.legacy_signals.iter().find(|s| {
+            matches!(s.as_str(), "wifi_wep" | "wifi_wpa1" | "wifi_open")
+        });
+        if let Some(sig) = weak_wifi {
+            let (mode_label, summary) = match sig.as_str() {
+                "wifi_wep" => (
+                    "WEP",
+                    "Your Wi-Fi network uses WEP, a 1990s security standard that can be broken in minutes. This usually means the router is very old or misconfigured.",
+                ),
+                "wifi_wpa1" => (
+                    "WPA / TKIP",
+                    "Your Wi-Fi network uses older WPA1/TKIP encryption, which is no longer secure and is common on routers from before 2012.",
+                ),
+                _ => (
+                    "Open (no password)",
+                    "Your current Wi-Fi network has no encryption password, so nearby devices can read traffic on the network.",
+                ),
+            };
+            out.push(RadarFinding {
+                advisory_id: "HRT-POSTURE-WIFI-SECURITY".to_string(),
+                cve: None,
+                urgency: AdvisoryUrgency::Urgent,
+                actively_exploited: false,
+                device_id: dev.id.clone(),
+                device_label: dev.label.clone(),
+                title: format!("Your Wi-Fi is using unsafe security ({mode_label})"),
+                plain_summary: summary.to_string(),
+                steps: vec![
+                    "Open your router's Wi-Fi settings and switch security to WPA3-Personal or WPA2-Personal (AES).".to_string(),
+                    "If your router is too old to support WPA2 (AES) or WPA3, plan to replace it.".to_string(),
+                ],
+                unpatchable_workaround: Some(OPENWRT_REPLACEMENT_TIP.to_string()),
+                technical_detail: format!("wifi_security={sig}"),
+                source_url: None,
+            });
+        }
+    }
+
+    // P6: Comprehensive Fossil & Staleness Detector (catches unpatched 2008-2020 routers and
+    //     abandoned gadgets without needing a per-model CVE entry)
+    evaluate_fossil_posture(dev, reference_year, out);
+}
+
+fn evaluate_fossil_posture(
+    dev: &DeviceFingerprint,
+    reference_year: u16,
+    out: &mut Vec<RadarFinding>,
+) {
+    let mut urgent_reasons: Vec<String> = Vec::new();
+    let mut recommended_reasons: Vec<String> = Vec::new();
+    let mut tech_tags: Vec<String> = Vec::new();
+    let mut oldest_year_hint: Option<u16> = None;
+
+    // 1. Embedded Linux kernel age from UPnP/SSDP banners (`Linux/2.4.x`, `2.6.x`, `3.x`, `4.4-4.14`)
+    if let Some(kver) = &dev.kernel_version {
+        let parts: Vec<u32> = kver
+            .split('.')
+            .take(2)
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if let Some(&major) = parts.first() {
+            let minor = parts.get(1).copied().unwrap_or(0);
+            if major <= 2 {
+                urgent_reasons.push(format!("very old Linux {kver} system software"));
+                tech_tags.push(format!("kernel={kver}(eol_2011_2016)"));
+            } else if major == 3 {
+                urgent_reasons.push(format!("end-of-life Linux {kver} system software (unsupported since 2020)"));
+                tech_tags.push(format!("kernel={kver}(eol_2020)"));
+            } else if major == 4 && minor <= 14 {
+                recommended_reasons.push(format!("aging Linux {kver} system software (no longer receiving kernel security fixes)"));
+                tech_tags.push(format!("kernel={kver}(eol_4x)"));
+            }
+        }
+    }
+
+    // 2. Firmware build / TLS certificate creation year (`Last-Modified`, copyright, X.509 NotBefore)
+    if let Some(year) = dev.firmware_build_year {
+        if year >= 1998 && year <= reference_year {
+            let age = reference_year.saturating_sub(year);
+            if age >= 6 {
+                urgent_reasons.push(format!("software or security certificate dated {year} ({age} years old)"));
+                tech_tags.push(format!("build_year={year}"));
+                oldest_year_hint = Some(year);
+            } else if age >= 4 {
+                recommended_reasons.push(format!("software or certificate dated {year} ({age} years old)"));
+                tech_tags.push(format!("build_year={year}"));
+                oldest_year_hint = Some(year);
+            }
+        }
+    }
+
+    // 3. Discontinued / prehistoric embedded web servers (beyond Boa, which has its own CVE rule)
+    const ABANDONED_WEB_SERVERS: &[(&str, &str)] = &[
+        ("rompager", "RomPager (discontinued router web server linked to Misfortune Cookie)"),
+        ("mini_httpd", "mini_httpd (legacy embedded web server)"),
+        ("thttpd", "thttpd (legacy embedded web server)"),
+        ("micro_httpd", "micro_httpd (legacy embedded web server)"),
+        ("mathopd", "Mathopd (legacy embedded web server)"),
+    ];
+    for svc in &dev.services {
+        for (prod, desc) in ABANDONED_WEB_SERVERS {
+            if svc.product.eq_ignore_ascii_case(prod) {
+                urgent_reasons.push((*desc).to_string());
+                tech_tags.push(format!("web_server={}", svc.product));
+            }
+        }
+    }
+
+    // 4. Cryptographic & legacy protocol fossils
+    for sig in &dev.legacy_signals {
+        match sig.as_str() {
+            "tls_1_0" | "tls_1_1" => {
+                urgent_reasons.push("outdated HTTPS encryption (TLS 1.0/1.1)".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "cert_md5" | "cert_sha1" | "cert_rsa_1024" => {
+                urgent_reasons.push("weak legacy HTTPS certificate (SHA-1/MD5 or 1024-bit RSA)".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "ssh_legacy_kex_only" => {
+                urgent_reasons.push("obsolete SSH cryptography (1024-bit SHA-1 key exchange only)".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "smbv1" => {
+                urgent_reasons.push("unsafe legacy SMBv1 file sharing (WannaCry/EternalBlue era)".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "tr069" => {
+                recommended_reasons.push("ISP remote-management port (TR-069 / port 7547) is reachable".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "ftp" => {
+                recommended_reasons.push("unencrypted FTP file service (port 21) is turned on".to_string());
+                tech_tags.push(sig.clone());
+            }
+            "http_only_admin" => {
+                // Corroborating signal only so modern LAN-only HTTP ISP routers do not false-alarm
+                tech_tags.push(sig.clone());
+            }
+            _ => {}
+        }
+    }
+
+    if urgent_reasons.is_empty() && recommended_reasons.is_empty() {
+        return;
+    }
+
+    let is_urgent = !urgent_reasons.is_empty();
+    let mut all_reasons = urgent_reasons;
+    all_reasons.extend(recommended_reasons);
+    if dev.legacy_signals.iter().any(|s| s == "http_only_admin") {
+        all_reasons.push("admin login page uses unencrypted HTTP without HTTPS".to_string());
+    }
+
+    let noun = if dev.is_gateway { "router" } else { "device" };
+    let title = if let Some(yr) = oldest_year_hint {
+        format!(
+            "{} appears severely outdated (software from around {yr})",
+            dev.label
+        )
+    } else if is_urgent {
+        format!(
+            "{} is running outdated, unsupported software",
+            dev.label
+        )
+    } else {
+        format!(
+            "{} shows signs of aging software or legacy services",
+            dev.label
+        )
+    };
+
+    let plain_summary = format!(
+        "Hearth found outdated security components on this {noun}: {}. Older {noun}s that no longer receive security updates are frequent targets for automated home-network attacks.",
+        all_reasons.join("; ")
+    );
+
+    let steps = if dev.is_gateway {
+        vec![
+            format!(
+                "Open your router settings page (http://{}) and check for an official firmware update.",
+                dev.ip.as_deref().unwrap_or("192.168.1.1")
+            ),
+            "If your internet provider supplied this router, call them and ask for a free modern replacement.".to_string(),
+            "If you bought this router yourself and updates are no longer offered, replace it with a modern router.".to_string(),
+        ]
+    } else {
+        vec![
+            "Check the manufacturer's app or website for a firmware update for this device.".to_string(),
+            "Turn off legacy services you do not need (such as SMBv1 file sharing or FTP).".to_string(),
+            "If the vendor no longer releases updates, move this device to an isolated Guest Wi-Fi network or replace it.".to_string(),
+        ]
+    };
+
+    out.push(RadarFinding {
+        advisory_id: if dev.is_gateway {
+            "HRT-POSTURE-FOSSIL-ROUTER".to_string()
+        } else {
+            "HRT-POSTURE-FOSSIL-DEVICE".to_string()
+        },
+        cve: None,
+        urgency: if is_urgent {
+            AdvisoryUrgency::Urgent
+        } else {
+            AdvisoryUrgency::Recommended
+        },
+        actively_exploited: false,
+        device_id: dev.id.clone(),
+        device_label: dev.label.clone(),
+        title,
+        plain_summary,
+        steps,
+        unpatchable_workaround: if dev.is_gateway {
+            Some(OPENWRT_REPLACEMENT_TIP.to_string())
+        } else {
+            Some("Keep unsupported home gadgets isolated on Guest Wi-Fi with remote internet access disabled.".to_string())
+        },
+        technical_detail: format!(
+            "ip={} fossils=[{}]",
+            dev.ip.as_deref().unwrap_or("unknown"),
+            tech_tags.join(",")
+        ),
+        source_url: None,
+    });
 }
 
 fn matches_advisory(dev: &DeviceFingerprint, matcher: &AdvisoryMatch) -> Option<String> {
@@ -508,7 +759,16 @@ fn matches_advisory(dev: &DeviceFingerprint, matcher: &AdvisoryMatch) -> Option<
             vendor_contains,
             model_contains,
             affected_firmware_below,
+            exclude_os_families,
         } => {
+            if let Some(os_fam) = dev.os_family.as_deref() {
+                if exclude_os_families
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(os_fam))
+                {
+                    return None;
+                }
+            }
             let vendor_hay = format!(
                 "{} {} {}",
                 dev.mac_vendor.as_deref().unwrap_or(""),
@@ -620,11 +880,11 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 plain_summary: "Your router is running an old version of dnsmasq affected by DNSpooq flaws that can redirect web traffic or crash the router.".to_string(),
                 steps: vec![
                     "Install the latest firmware update for your router.".to_string(),
-                    "If no update exists from the manufacturer, consider replacing the router.".to_string(),
+                    "If no update exists from the manufacturer, consider replacing the router with an OpenWrt-compatible or pre-flashed OpenWrt model.".to_string(),
                 ],
-                unpatchable_workaround: Some(
-                    "Enable DNS-over-HTTPS (Secure DNS) inside Chrome, Firefox, or your phone settings so your browser does not rely on the router's DNS.".to_string(),
-                ),
+                unpatchable_workaround: Some(format!(
+                    "Enable DNS-over-HTTPS (Secure DNS) inside Chrome, Firefox, or your phone settings so your browser does not rely on the router's DNS. {OPENWRT_REPLACEMENT_TIP}"
+                )),
                 source_url: Some("https://thekelleys.org.uk/dnsmasq/CHANGELOG".to_string()),
             },
             AdvisoryEntry {
@@ -642,10 +902,31 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                     "Check whether the manufacturer offers a newer firmware update.".to_string(),
                     "Turn off remote viewing / WAN management immediately.".to_string(),
                 ],
-                unpatchable_workaround: Some(
-                    "Move this device to an isolated Guest Wi-Fi network and plan to replace it with a supported model.".to_string(),
-                ),
+                unpatchable_workaround: Some(format!(
+                    "Move this device to an isolated Guest Wi-Fi network and plan to replace it. {OPENWRT_REPLACEMENT_TIP}"
+                )),
                 source_url: Some("https://www.cisa.gov/news-events/alerts".to_string()),
+            },
+            AdvisoryEntry {
+                id: "HRT-ADV-ZBT-ENDLESSDOORS".to_string(),
+                cve: Some("CVE-2026-66747".to_string()),
+                urgency: AdvisoryUrgency::Urgent,
+                actively_exploited: true,
+                matcher: AdvisoryMatch::DeviceModel {
+                    vendor_contains: "zbtlink".to_string(),
+                    model_contains: None,
+                    affected_firmware_below: None,
+                    exclude_os_families: vec!["openwrt".to_string()],
+                },
+                title: "Your router matches Zbtlink hardware affected by a factory backdoor (ENDLESSDOORS)".to_string(),
+                plain_summary: "Security researchers found a factory-installed remote-control backdoor across 20+ Zbtlink router models (also sold under white-label names such as Wiflyer). Changing your password or doing a factory reset does not remove it.".to_string(),
+                steps: vec![
+                    "Unplug or isolate this router from sensitive home devices as soon as possible.".to_string(),
+                    "Replace the router with a trusted model (ideally an OpenWrt-compatible or pre-flashed OpenWrt router so you receive long-term security updates).".to_string(),
+                    "Advanced option: if your exact board is supported, flash clean official OpenWrt firmware from openwrt.org to wipe the factory software.".to_string(),
+                ],
+                unpatchable_workaround: Some(OPENWRT_REPLACEMENT_TIP.to_string()),
+                source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2026-66747".to_string()),
             },
             AdvisoryEntry {
                 id: "HRT-ADV-GOAHEAD-001".to_string(),
@@ -842,6 +1123,7 @@ mod tests {
                         vendor_contains: "vtech".into(),
                         model_contains: Some("vm901".into()),
                         affected_firmware_below: Some("1.4.0".into()),
+                        exclude_os_families: Vec::new(),
                     },
                     title: "Update your VTech VM901 baby monitor".into(),
                     plain_summary: "Fixes remote stream access issue.".into(),
@@ -858,6 +1140,7 @@ mod tests {
                         vendor_contains: "bosch".into(),
                         model_contains: Some("home connect".into()),
                         affected_firmware_below: Some("2.5.0".into()),
+                        exclude_os_families: Vec::new(),
                     },
                     title: "Update your Bosch Home Connect dishwasher".into(),
                     plain_summary: "Fixes local Wi-Fi provisioning bug.".into(),
@@ -919,5 +1202,94 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_devices(&[vtech_unknown_fw], &feed).is_empty());
+    }
+
+    #[test]
+    fn fossil_detector_catches_2008_router_and_zbtlink_with_openwrt_advice() {
+        // 1. 2008 unpatched router with ZERO CVE entry for its model: caught via fossil age + Linux 2.6 + TLS 1.0 + RomPager
+        let router_2008 = DeviceFingerprint {
+            id: "gw-2008".into(),
+            label: "Your Linksys router (192.168.1.1)".into(),
+            ip: Some("192.168.1.1".into()),
+            mac_vendor: Some("Linksys".into()),
+            is_gateway: true,
+            firmware_build_year: Some(2008),
+            kernel_version: Some("2.6.22".into()),
+            legacy_signals: vec!["tls_1_0".into(), "cert_sha1".into(), "http_only_admin".into()],
+            services: vec![ObservedService {
+                port: 80,
+                protocol: "tcp".into(),
+                product: "rompager".into(),
+                version: Some("4.07".into()),
+                raw_banner: "Server: RomPager/4.07".into(),
+                unauthenticated: false,
+            }],
+            ..Default::default()
+        };
+        let findings_2008 = evaluate_devices(&[router_2008], &builtin_baseline_feed());
+        let fossil = findings_2008
+            .iter()
+            .find(|f| f.advisory_id == "HRT-POSTURE-FOSSIL-ROUTER")
+            .expect("must flag 2008 router as urgent fossil");
+        assert_eq!(fossil.urgency, AdvisoryUrgency::Urgent);
+        assert!(fossil.title.contains("2008"));
+        assert!(
+            fossil
+                .unpatchable_workaround
+                .as_deref()
+                .unwrap_or("")
+                .contains("OpenWrt")
+        );
+
+        // 2. Zbtlink white-label router (OUI vendor Zbtlink) -> urgent ENDLESSDOORS alert + OpenWrt guidance
+        let zbt_stock = DeviceFingerprint {
+            id: "gw-zbt".into(),
+            label: "Your Zbtlink router (Wiflyer WE826)".into(),
+            ip: Some("192.168.1.1".into()),
+            mac_vendor: Some("Zbtlink".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        let findings_zbt = evaluate_devices(&[zbt_stock], &builtin_baseline_feed());
+        assert!(
+            findings_zbt
+                .iter()
+                .any(|f| f.advisory_id == "HRT-ADV-ZBT-ENDLESSDOORS"
+                    && f.urgency == AdvisoryUrgency::Urgent)
+        );
+
+        // 3. Same Zbtlink hardware AFTER user flashed clean official OpenWrt -> stays quiet!
+        let zbt_openwrt = DeviceFingerprint {
+            id: "gw-zbt-owrt".into(),
+            label: "Your Zbtlink router (192.168.1.1)".into(),
+            ip: Some("192.168.1.1".into()),
+            mac_vendor: Some("Zbtlink".into()),
+            os_family: Some("openwrt".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        let findings_owrt = evaluate_devices(&[zbt_openwrt], &builtin_baseline_feed());
+        assert!(
+            !findings_owrt
+                .iter()
+                .any(|f| f.advisory_id == "HRT-ADV-ZBT-ENDLESSDOORS"),
+            "clean OpenWrt on Zbtlink hardware must not false-alarm"
+        );
+
+        // 4. Local host on WEP Wi-Fi -> urgent Wi-Fi security alert
+        let wep_host = DeviceFingerprint {
+            id: "local-host".into(),
+            label: "This computer".into(),
+            is_local_host: true,
+            legacy_signals: vec!["wifi_wep".into()],
+            ..Default::default()
+        };
+        let findings_wep = evaluate_devices(&[wep_host], &builtin_baseline_feed());
+        assert!(
+            findings_wep
+                .iter()
+                .any(|f| f.advisory_id == "HRT-POSTURE-WIFI-SECURITY"
+                    && f.urgency == AdvisoryUrgency::Urgent)
+        );
     }
 }

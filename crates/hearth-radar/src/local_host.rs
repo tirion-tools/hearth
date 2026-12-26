@@ -15,6 +15,10 @@ pub fn fingerprint_local_host() -> DeviceFingerprint {
 
     let os_family = canonical_os_family(&os_name);
     let installed_apps = discover_installed_apps();
+    let mut legacy_signals = Vec::new();
+    if let Some(wifi_sig) = detect_weak_wifi_security() {
+        legacy_signals.push(wifi_sig.to_string());
+    }
 
     DeviceFingerprint {
         id: "local-host".to_string(),
@@ -27,10 +31,106 @@ pub fn fingerprint_local_host() -> DeviceFingerprint {
         os_version,
         model: None,
         firmware_version: None,
+        firmware_build_year: None,
+        kernel_version: None,
+        legacy_signals,
         installed_apps,
         services: Vec::new(),
         upnp_forwarded_ports: Vec::new(),
     }
+}
+
+/// Unprivileged local Wi-Fi security mode check (zero network packets): flags WEP, WPA1/TKIP,
+/// or Open Wi-Fi so users on ancient 2005-2012 routers or misconfigured hotspots get warned.
+fn detect_weak_wifi_security() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("nmcli")
+            .args(["-t", "-f", "ACTIVE,SECURITY", "dev", "wifi"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(sec) = line.strip_prefix("yes:") {
+                return classify_wifi_security(sec);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("netsh")
+            .args(["wlan", "show", "interfaces"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut auth = String::new();
+        let mut cipher = String::new();
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "authentication" {
+                    auth = v.trim().to_string();
+                } else if kl == "cipher" {
+                    cipher = v.trim().to_string();
+                }
+            }
+        }
+        if auth.is_empty() && cipher.is_empty() {
+            return None;
+        }
+        return classify_wifi_security(&format!("{auth} {cipher}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("system_profiler")
+            .arg("SPAirPortDataType")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("Security") {
+                    return classify_wifi_security(v.trim());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Classify a Wi-Fi security string (`"WPA2"`, `"WPA3"`, `"WEP"`, `"WPA1 TKIP"`, `"Open"`).
+/// Returns `Some("wifi_wep" | "wifi_wpa1" | "wifi_open")` for unsafe modes, `None` for WPA2/WPA3.
+pub fn classify_wifi_security(raw: &str) -> Option<&'static str> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.is_empty() || up == "--" || up == "NONE" || up == "OPEN" {
+        return Some("wifi_open");
+    }
+    if up.contains("WPA3") || up.contains("SAE") || up.contains("WPA2") {
+        // Modern WPA2/WPA3 unless exclusively TKIP with no CCMP/AES
+        if up.contains("TKIP") && !up.contains("CCMP") && !up.contains("AES") && !up.contains("WPA3") {
+            return Some("wifi_wpa1");
+        }
+        return None;
+    }
+    if up.contains("WEP") {
+        return Some("wifi_wep");
+    }
+    if up.contains("WPA") || up.contains("TKIP") {
+        return Some("wifi_wpa1");
+    }
+    None
 }
 
 fn canonical_os_family(raw: &str) -> String {
@@ -195,5 +295,18 @@ mod tests {
             extract_first_version("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13"),
             Some("9.6p1".to_string())
         );
+    }
+
+    #[test]
+    fn classifies_weak_and_modern_wifi_security_modes() {
+        assert_eq!(classify_wifi_security("WPA2"), None);
+        assert_eq!(classify_wifi_security("WPA2 WPA3"), None);
+        assert_eq!(classify_wifi_security("WPA3-Personal"), None);
+        assert_eq!(classify_wifi_security("WPA2-Personal CCMP"), None);
+        assert_eq!(classify_wifi_security("WEP"), Some("wifi_wep"));
+        assert_eq!(classify_wifi_security("WPA1"), Some("wifi_wpa1"));
+        assert_eq!(classify_wifi_security("WPA-Personal TKIP"), Some("wifi_wpa1"));
+        assert_eq!(classify_wifi_security("Open"), Some("wifi_open"));
+        assert_eq!(classify_wifi_security("--"), Some("wifi_open"));
     }
 }

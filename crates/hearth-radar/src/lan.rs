@@ -12,7 +12,8 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::{
-    fetch_local_http_get_limited, is_private_home_ipv4, parse_upnp_root_desc,
+    extract_linux_kernel_version, fetch_local_http_get_limited, is_private_home_ipv4,
+    parse_upnp_root_desc,
 };
 
 /// Hard cap on SSDP device XML body read per LAN gadget (16 KiB).
@@ -69,6 +70,7 @@ pub struct SsdpDeviceInfo {
     pub model_name: Option<String>,
     pub model_number: Option<String>,
     pub firmware_version: Option<String>,
+    pub kernel_version: Option<String>,
     pub server_banner: Option<String>,
 }
 
@@ -521,12 +523,14 @@ pub fn parse_ssdp_device_xml(xml: &str, server_banner: Option<&str>) -> SsdpDevi
     let firmware_version = desc
         .firmware_version
         .or_else(|| server_banner.and_then(extract_ssdp_server_firmware));
+    let kernel_version = server_banner.and_then(extract_linux_kernel_version);
     SsdpDeviceInfo {
         friendly_name: desc.friendly_name,
         manufacturer: desc.manufacturer,
         model_name: desc.model_name,
         model_number: desc.model_number,
         firmware_version,
+        kernel_version,
         server_banner: server_banner.map(|s| s.trim().chars().take(120).collect()),
     }
 }

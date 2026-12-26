@@ -53,9 +53,9 @@
       "plain_summary": "Your router is running an old version of dnsmasq affected by DNSpooq flaws that can redirect web traffic or crash the router.",
       "steps": [
         "Install the latest firmware update for your router.",
-        "If no update exists from the manufacturer, consider replacing the router."
+        "If no update exists from the manufacturer, consider replacing the router with an OpenWrt-compatible or pre-flashed OpenWrt model."
       ],
-      "unpatchable_workaround": "Enable DNS-over-HTTPS (Secure DNS) inside Chrome, Firefox, or your phone settings so your browser does not rely on the router's DNS.",
+      "unpatchable_workaround": "Enable DNS-over-HTTPS (Secure DNS) inside Chrome, Firefox, or your phone settings so your browser does not rely on the router's DNS. When replacing a router, look for an OpenWrt-compatible or pre-flashed OpenWrt model (such as OpenWrt One or GL.iNet) so it continues getting security updates for years.",
       "source_url": "https://thekelleys.org.uk/dnsmasq/CHANGELOG"
     },
     {
@@ -74,8 +74,30 @@
         "Check whether the manufacturer offers a newer firmware update.",
         "Turn off remote viewing / WAN management immediately."
       ],
-      "unpatchable_workaround": "Move this device to an isolated Guest Wi-Fi network and plan to replace it with a supported model.",
+      "unpatchable_workaround": "Move this device to an isolated Guest Wi-Fi network and plan to replace it. For routers, choose an OpenWrt-compatible or pre-flashed OpenWrt model (such as OpenWrt One or GL.iNet) so it is not abandoned after 1 to 2 years.",
       "source_url": "https://www.cisa.gov/news-events/alerts"
+    },
+    {
+      "id": "HRT-ADV-ZBT-ENDLESSDOORS",
+      "cve": "CVE-2026-66747",
+      "urgency": "urgent",
+      "actively_exploited": true,
+      "matcher": {
+        "kind": "device_model",
+        "vendor_contains": "zbtlink",
+        "model_contains": null,
+        "affected_firmware_below": null,
+        "exclude_os_families": ["openwrt"]
+      },
+      "title": "Your router matches Zbtlink hardware affected by a factory backdoor (ENDLESSDOORS)",
+      "plain_summary": "Security researchers found a factory-installed remote-control backdoor across 20+ Zbtlink router models (also sold under white-label brands such as Wiflyer). Changing your password or doing a factory reset does not remove it.",
+      "steps": [
+        "Unplug or isolate this router from sensitive home devices as soon as possible.",
+        "Replace it with a trusted router, ideally an OpenWrt-compatible or pre-flashed OpenWrt model (such as OpenWrt One or GL.iNet) for long-term security updates.",
+        "Advanced option: if your exact hardware is supported, flash clean official OpenWrt firmware from openwrt.org to wipe the factory software."
+      ],
+      "unpatchable_workaround": "When replacing a router, look for an OpenWrt-compatible router or one that ships pre-flashed with OpenWrt (such as OpenWrt One or GL.iNet models). Many consumer router brands stop releasing security updates after 1 to 2 years, while OpenWrt keeps providing security updates for many years.",
+      "source_url": "https://nvd.nist.gov/vuln/detail/CVE-2026-66747"
     },
     {
       "id": "HRT-ADV-GOAHEAD-001",

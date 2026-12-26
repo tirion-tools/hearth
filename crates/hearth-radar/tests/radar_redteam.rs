@@ -211,4 +211,144 @@ fn redteam_ssdp_location_refuses_ssrf_and_extracts_household_appliances() {
     assert_eq!(cam.manufacturer.as_deref(), Some("VTech"));
     assert_eq!(cam.model_name.as_deref(), Some("VM901"));
     assert_eq!(cam.firmware_version.as_deref(), Some("1.2.4"));
+    assert_eq!(cam.kernel_version.as_deref(), Some("3.10"));
+}
+
+#[test]
+fn redteam_fossil_parsers_detect_2008_routers_tls_ssh_smbv1_and_zbtlink() {
+    use hearth_radar::fingerprint::{
+        extract_linux_kernel_version, parse_smbv1_negotiate_response,
+        parse_ssh_kexinit_is_legacy_only, parse_tls_server_records, parse_x509_cert_fossils,
+    };
+
+    // 1. 2008 HTTP router with RomPager + Last-Modified from 2008
+    let old_http = concat!(
+        "HTTP/1.0 200 OK\r\n",
+        "Server: RomPager/4.07 UPnP/1.0\r\n",
+        "Last-Modified: Thu, 14 Aug 2008 09:12:00 GMT\r\n\r\n",
+        "<html><title>Linksys WRT54G</title></html>"
+    );
+    let parsed_old = parse_http_response(old_http, 80).unwrap();
+    assert_eq!(parsed_old.service.as_ref().unwrap().product, "rompager");
+    assert_eq!(parsed_old.build_year, Some(2008));
+
+    // 2. Zbtlink / Wiflyer white-label router HTTP detection vs clean OpenWrt LuCI detection
+    let wiflyer_http = "HTTP/1.1 200 OK\r\nServer: uhttpd\r\n\r\n<title>Wiflyer WE826 Router</title>";
+    let parsed_zbt = parse_http_response(wiflyer_http, 80).unwrap();
+    assert_eq!(parsed_zbt.inferred_vendor.as_deref(), Some("Zbtlink"));
+    assert_eq!(parsed_zbt.inferred_os_family, None);
+
+    let openwrt_http = "HTTP/1.1 200 OK\r\nServer: uhttpd\r\n\r\n<title>OpenWrt - LuCI</title>";
+    let parsed_owrt = parse_http_response(openwrt_http, 80).unwrap();
+    assert_eq!(parsed_owrt.inferred_os_family.as_deref(), Some("openwrt"));
+
+    // 3. UPnP Linux kernel extraction
+    assert_eq!(
+        extract_linux_kernel_version("Linux/2.6.36 UPnP/1.1 MiniUPnPd/1.6").as_deref(),
+        Some("2.6.36")
+    );
+
+    // 4. SSH_MSG_KEXINIT legacy-only vs modern KEX detection
+    fn build_kexinit(kex_csv: &str) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        let kex_b = kex_csv.as_bytes();
+        let payload_len = 1 + 1 + 16 + 4 + kex_b.len();
+        pkt.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        pkt.push(0); // padding_length
+        pkt.push(20); // SSH_MSG_KEXINIT
+        pkt.extend_from_slice(&[0x11; 16]); // cookie
+        pkt.extend_from_slice(&(kex_b.len() as u32).to_be_bytes());
+        pkt.extend_from_slice(kex_b);
+        pkt
+    }
+    assert!(parse_ssh_kexinit_is_legacy_only(&build_kexinit(
+        "diffie-hellman-group1-sha1,diffie-hellman-group14-sha1"
+    )));
+    assert!(!parse_ssh_kexinit_is_legacy_only(&build_kexinit(
+        "curve25519-sha256,diffie-hellman-group14-sha1"
+    )));
+
+    // 5. Synthetic TLS 1.0 ServerHello + 2009 SHA-1 RSA-1024 DER Certificate
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(val);
+        out
+    }
+    let sha1_rsa_oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]);
+    let sig_alg = der_tlv(0x30, &sha1_rsa_oid);
+    let serial = der_tlv(0x02, &[0x01]);
+    let issuer = der_tlv(0x30, &[]);
+    let mut validity_body = der_tlv(0x17, b"090512000000Z"); // 2009 UTCTime
+    validity_body.extend_from_slice(&der_tlv(0x17, b"190512000000Z"));
+    let validity = der_tlv(0x30, &validity_body);
+    let subject = der_tlv(0x30, &[]);
+    // RSA-1024 SubjectPublicKeyInfo (128-byte modulus)
+    let rsa_oid = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]);
+    let spki_alg = der_tlv(0x30, &rsa_oid);
+    let mut rsa_pub_body = der_tlv(0x02, &[0xAB; 128]);
+    rsa_pub_body.extend_from_slice(&der_tlv(0x02, &[0x01, 0x00, 0x01]));
+    let mut bit_val = vec![0x00]; // 0 unused bits
+    bit_val.extend_from_slice(&der_tlv(0x30, &rsa_pub_body));
+    let mut spki_body = spki_alg;
+    spki_body.extend_from_slice(&der_tlv(0x03, &bit_val));
+    let spki = der_tlv(0x30, &spki_body);
+
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&serial);
+    tbs_body.extend_from_slice(&sig_alg);
+    tbs_body.extend_from_slice(&issuer);
+    tbs_body.extend_from_slice(&validity);
+    tbs_body.extend_from_slice(&subject);
+    tbs_body.extend_from_slice(&spki);
+    let cert_der = der_tlv(0x30, &der_tlv(0x30, &tbs_body));
+
+    // Build TLS record containing ServerHello (TLS 1.0 = 0x0301) + Certificate
+    let sh_body = [0x03, 0x01, 0x00, 0x00];
+    let mut hs = vec![0x02, 0x00, 0x00, sh_body.len() as u8];
+    hs.extend_from_slice(&sh_body);
+    let list_len = 3 + cert_der.len();
+    let clen = cert_der.len();
+    let cert_msg_len = 3 + list_len;
+    hs.extend_from_slice(&[
+        0x0B,
+        (cert_msg_len >> 16) as u8,
+        (cert_msg_len >> 8) as u8,
+        cert_msg_len as u8,
+        (list_len >> 16) as u8,
+        (list_len >> 8) as u8,
+        list_len as u8,
+        (clen >> 16) as u8,
+        (clen >> 8) as u8,
+        clen as u8,
+    ]);
+    hs.extend_from_slice(&cert_der);
+    let mut tls_rec = vec![0x16, 0x03, 0x01, (hs.len() >> 8) as u8, hs.len() as u8];
+    tls_rec.extend_from_slice(&hs);
+
+    let tls = parse_tls_server_records(&tls_rec);
+    assert!(tls.legacy_signals.contains(&"tls_1_0".to_string()));
+    assert!(tls.legacy_signals.contains(&"cert_sha1".to_string()));
+    assert!(tls.legacy_signals.contains(&"cert_rsa_1024".to_string()));
+    assert_eq!(tls.cert_not_before_year, Some(2009));
+
+    // Truncated/corrupt DER must never panic
+    assert_eq!(parse_x509_cert_fossils(&[0x30, 0x82, 0xFF, 0xFF]).cert_not_before_year, None);
+
+    // 6. SMBv1 negotiate accept vs dialect rejected (0xFFFF)
+    let mut smb_ok = vec![0u8; 42];
+    smb_ok[4..8].copy_from_slice(b"\xFFSMB");
+    smb_ok[8] = 0x72;
+    smb_ok[36] = 17; // WordCount
+    smb_ok[37..39].copy_from_slice(&0u16.to_le_bytes()); // Dialect 0 accepted
+    assert!(parse_smbv1_negotiate_response(&smb_ok));
+
+    let mut smb_rej = smb_ok.clone();
+    smb_rej[37..39].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    assert!(!parse_smbv1_negotiate_response(&smb_rej));
 }

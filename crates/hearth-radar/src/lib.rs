@@ -270,6 +270,9 @@ fn build_device_fingerprint(
         if fp.firmware_version.is_none() {
             fp.firmware_version = s.firmware_version.clone();
         }
+        if fp.kernel_version.is_none() {
+            fp.kernel_version = s.kernel_version.clone();
+        }
         if !is_gateway {
             if let Some(friendly) = &s.friendly_name {
                 if !friendly.is_empty() {

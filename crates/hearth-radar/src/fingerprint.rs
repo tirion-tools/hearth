@@ -53,9 +53,12 @@ pub fn fingerprint_lan_device(
         return fp;
     }
 
-    // 1. SSH banner grab (`TCP :22`) -> catches Dropbear & OpenSSH exact versions!
-    if let Some(ssh) = probe_ssh_banner(ip, 22, timeout) {
+    // 1. SSH banner grab + KEXINIT legacy-crypto check (`TCP :22`) -> Dropbear, OpenSSH, ancient SSH
+    if let Some((ssh, legacy_kex)) = probe_ssh_banner(ip, 22, timeout) {
         fp.services.push(ssh);
+        if legacy_kex {
+            push_unique_signal(&mut fp.legacy_signals, "ssh_legacy_kex_only");
+        }
     }
 
     // 2. Telnet exposure check (`TCP :23`)
@@ -63,10 +66,12 @@ pub fn fingerprint_lan_device(
         fp.services.push(telnet);
     }
 
-    // 3. HTTP admin banner (`TCP :80`, plus `:8080` on gateway)
+    // 3. HTTP admin banner (`TCP :80`, plus `:8080` on gateway) + static firmware build date
+    let mut http_responded = false;
     let http_ports: &[u16] = if is_gateway { &[80, 8080] } else { &[80] };
     for &port in http_ports {
         if let Some(info) = probe_http_banner(ip, port, timeout) {
+            http_responded = true;
             if let Some(svc) = info.service {
                 fp.services.push(svc);
             }
@@ -76,6 +81,20 @@ pub fn fingerprint_lan_device(
             if fp.model.is_none() {
                 fp.model = info.inferred_model;
             }
+            if fp.os_family.is_none() {
+                fp.os_family = info.inferred_os_family;
+            }
+            if let Some(yr) = info.build_year {
+                fp.firmware_build_year = Some(
+                    fp.firmware_build_year
+                        .map_or(yr, |prev| prev.min(yr)),
+                );
+            }
+        }
+    }
+    if is_gateway && http_responded && fp.firmware_build_year.is_none() {
+        if let Some(yr) = probe_http_favicon_build_year(ip, 80, timeout) {
+            fp.firmware_build_year = Some(yr);
         }
     }
 
@@ -86,7 +105,8 @@ pub fn fingerprint_lan_device(
         }
     }
 
-    // 5. Gateway-only checks: router DNS `version.bind` (catches `dnsmasq`) + UPnP IGD audit
+    // 5. Gateway-only checks: DNS `version.bind`, UPnP IGD + kernel age, HTTPS TLS/X.509 fossils,
+    //    and legacy protocol exposure (SMBv1 :445, TR-069 :7547, FTP :21)
     if is_gateway {
         if let Some(dns) = probe_dns_version_bind(ip, timeout) {
             fp.services.push(dns);
@@ -101,24 +121,63 @@ pub fn fingerprint_lan_device(
             if fp.model.is_none() {
                 fp.model = upnp.model_name;
             }
+            if fp.kernel_version.is_none() {
+                fp.kernel_version = upnp.kernel_version;
+            }
             fp.upnp_forwarded_ports = upnp.forwarded_ports;
+        }
+
+        // HTTPS TLS version & X.509 certificate fossil check (`:443`, fallback `:8443`)
+        let tls_info = probe_tls_fossils(ip, 443, timeout)
+            .or_else(|| probe_tls_fossils(ip, 8443, timeout));
+        if let Some(tls) = tls_info {
+            for sig in tls.legacy_signals {
+                push_unique_signal(&mut fp.legacy_signals, &sig);
+            }
+            if let Some(yr) = tls.cert_not_before_year {
+                fp.firmware_build_year = Some(
+                    fp.firmware_build_year
+                        .map_or(yr, |prev| prev.min(yr)),
+                );
+            }
+        } else if http_responded {
+            push_unique_signal(&mut fp.legacy_signals, "http_only_admin");
+        }
+
+        // Legacy router protocol exposure (SMBv1, TR-069, FTP)
+        let quick = timeout.min(Duration::from_millis(450));
+        if probe_smbv1(ip, quick) {
+            push_unique_signal(&mut fp.legacy_signals, "smbv1");
+        }
+        if probe_tcp_port_open(ip, 7547, quick) {
+            push_unique_signal(&mut fp.legacy_signals, "tr069");
+        }
+        if probe_ftp_banner(ip, 21, quick) {
+            push_unique_signal(&mut fp.legacy_signals, "ftp");
         }
     }
 
     fp
 }
 
+fn push_unique_signal(signals: &mut Vec<String>, tag: &str) {
+    if !signals.iter().any(|s| s == tag) {
+        signals.push(tag.to_string());
+    }
+}
+
 // =========================================================================
 // 1. SSH Banner Probe & Parser (Dropbear / OpenSSH / MikroTik / libssh)
 // =========================================================================
 
-fn probe_ssh_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ObservedService> {
+fn probe_ssh_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<(ObservedService, bool)> {
     if !is_private_home_ipv4(ip) {
         return None;
     }
     let addr = SocketAddr::from((ip, port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let mut buf = [0u8; 256];
     let n = stream.read(&mut buf).ok()?;
     if n == 0 {
@@ -130,7 +189,63 @@ fn probe_ssh_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<Observ
         .unwrap_or("")
         .trim()
         .to_string();
-    parse_ssh_banner(&line, port)
+    let svc = parse_ssh_banner(&line, port)?;
+
+    // Gently exchange client identification to read the server's unauthenticated SSH_MSG_KEXINIT
+    // so we can spot 2008-era SSH daemons that only offer 1024-bit SHA-1 key exchange.
+    let mut legacy_kex = false;
+    let mut kex_bytes = Vec::new();
+    if let Some(lf) = buf[..n].iter().position(|&b| b == b'\n') {
+        if lf + 1 < n {
+            kex_bytes.extend_from_slice(&buf[lf + 1..n]);
+        }
+    }
+    if kex_bytes.len() < 24 && stream.write_all(b"SSH-2.0-HearthRadar_0.5\r\n").is_ok() {
+        let _ = stream.set_read_timeout(Some(timeout.min(Duration::from_millis(300))));
+        let mut kbuf = [0u8; 2048];
+        if let Ok(kn) = stream.read(&mut kbuf) {
+            kex_bytes.extend_from_slice(&kbuf[..kn]);
+        }
+    }
+    if !kex_bytes.is_empty() {
+        legacy_kex = parse_ssh_kexinit_is_legacy_only(&kex_bytes);
+    }
+
+    Some((svc, legacy_kex))
+}
+
+/// Inspect an RFC 4253 binary `SSH_MSG_KEXINIT` packet and return `true` when the server
+/// offers only legacy SHA-1 Diffie-Hellman KEX (`group1-sha1` / `group14-sha1`) with zero
+/// modern elliptic-curve or SHA-256 KEX algorithms.
+pub fn parse_ssh_kexinit_is_legacy_only(raw: &[u8]) -> bool {
+    // Packet framing: 4-byte packet_length, 1-byte padding_length, 1-byte msg_type (20), 16-byte cookie,
+    // followed by 4-byte length + ASCII comma-separated `kex_algorithms` name-list.
+    if raw.len() < 26 {
+        return false;
+    }
+    let pkt_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if pkt_len < 22 || pkt_len > 32_768 {
+        return false;
+    }
+    let msg_type = raw[5];
+    if msg_type != 20 {
+        return false;
+    }
+    let kex_len = u32::from_be_bytes([raw[22], raw[23], raw[24], raw[25]]) as usize;
+    let end = match 26usize.checked_add(kex_len) {
+        Some(e) if e <= raw.len() && kex_len <= 4096 => e,
+        _ => return false,
+    };
+    let kex_list = String::from_utf8_lossy(&raw[26..end]).to_ascii_lowercase();
+    let has_legacy_sha1 = kex_list.contains("diffie-hellman-group1-sha1")
+        || kex_list.contains("diffie-hellman-group14-sha1");
+    let has_modern = kex_list.contains("curve25519")
+        || kex_list.contains("ecdh-sha2")
+        || kex_list.contains("sha256")
+        || kex_list.contains("sha512")
+        || kex_list.contains("sntrup")
+        || kex_list.contains("mlkem");
+    has_legacy_sha1 && !has_modern
 }
 
 /// Parse an RFC 4253 SSH identification line (`SSH-2.0-dropbear_2025.88`, `SSH-2.0-OpenSSH_9.6p1 ...`).
@@ -211,6 +326,8 @@ pub struct HttpFingerprint {
     pub service: Option<ObservedService>,
     pub inferred_vendor: Option<String>,
     pub inferred_model: Option<String>,
+    pub inferred_os_family: Option<String>,
+    pub build_year: Option<u16>,
 }
 
 fn probe_http_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<HttpFingerprint> {
@@ -233,6 +350,32 @@ fn probe_http_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<HttpF
     parse_http_response(&text, port)
 }
 
+/// Issue a tiny `HEAD /favicon.ico` on the home router to read its SquashFS `Last-Modified` year
+/// when the dynamic CGI homepage omitted `Last-Modified`.
+fn probe_http_favicon_build_year(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<u16> {
+    if !is_private_home_ipv4(ip) {
+        return None;
+    }
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout.min(Duration::from_millis(450)))
+            .ok()?;
+    let _ = stream.set_read_timeout(Some(timeout.min(Duration::from_millis(450))));
+    let _ = stream.set_write_timeout(Some(timeout.min(Duration::from_millis(450))));
+    let req = format!("HEAD /favicon.ico HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = [0u8; 2048];
+    let n = stream.read(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw[..n]);
+    for line in text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("last-modified") {
+                return parse_http_date_year(v.trim());
+            }
+        }
+    }
+    None
+}
+
 /// Parse an HTTP response from a local router, NAS, camera, or baby monitor.
 pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
     if !raw.starts_with("HTTP/") {
@@ -245,6 +388,7 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
 
     let mut server_hdr: Option<String> = None;
     let mut auth_realm: Option<String> = None;
+    let mut last_modified_year: Option<u16> = None;
 
     for line in headers.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
@@ -256,6 +400,8 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
                 if let Some(r) = extract_quoted_value(val, "realm=") {
                     auth_realm = Some(r);
                 }
+            } else if kl == "last-modified" && last_modified_year.is_none() {
+                last_modified_year = parse_http_date_year(val);
             }
         }
     }
@@ -275,6 +421,14 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
             ("lighttpd".to_string(), extract_banner_version(&srv[i + 8..]))
         } else if let Some(i) = lower.find("mini_httpd") {
             ("mini_httpd".to_string(), extract_banner_version(&srv[i + 10..]))
+        } else if let Some(i) = lower.find("micro_httpd") {
+            ("micro_httpd".to_string(), extract_banner_version(&srv[i + 11..]))
+        } else if let Some(i) = lower.find("thttpd") {
+            ("thttpd".to_string(), extract_banner_version(&srv[i + 6..]))
+        } else if let Some(i) = lower.find("mathopd") {
+            ("mathopd".to_string(), extract_banner_version(&srv[i + 7..]))
+        } else if let Some(i) = lower.find("appweb") {
+            ("appweb".to_string(), extract_banner_version(&srv[i + 6..]))
         } else if lower.contains("uhttpd") {
             ("uhttpd".to_string(), None)
         } else if let Some(i) = lower.find("nginx") {
@@ -301,7 +455,20 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
     );
     let clue_lower = clue.to_ascii_lowercase();
 
+    if clue_lower.contains("openwrt") || clue_lower.contains("luci") {
+        fp.inferred_os_family = Some("openwrt".to_string());
+    }
+
     for (needle, vendor) in [
+        ("zbtlink", "Zbtlink"),
+        ("zhibotong", "Zbtlink"),
+        ("wiflyer", "Zbtlink"),
+        ("we826", "Zbtlink"),
+        ("we1326", "Zbtlink"),
+        ("we2805", "Zbtlink"),
+        ("wg3526", "Zbtlink"),
+        ("wg1608", "Zbtlink"),
+        ("cpe2801", "Zbtlink"),
         ("asus", "ASUSTeK"),
         ("rt-ax", "ASUSTeK"),
         ("rt-ac", "ASUSTeK"),
@@ -350,8 +517,48 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
     fp.inferred_model = auth_realm
         .filter(|r| r.len() >= 3 && r.len() <= 64)
         .or_else(|| title.filter(|t| t.len() >= 3 && t.len() <= 64));
+    fp.build_year = last_modified_year.or_else(|| extract_max_copyright_year(body));
 
     Some(fp)
+}
+
+/// Extract a 4-digit year (`1995..=2035`) from an HTTP `Last-Modified` date header.
+pub fn parse_http_date_year(date_val: &str) -> Option<u16> {
+    for tok in date_val.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4 {
+            if let Ok(yr) = tok.parse::<u16>() {
+                if (1995..=2035).contains(&yr) {
+                    return Some(yr);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the newest 4-digit year (`1995..=2035`) mentioned near a copyright notice in HTML.
+fn extract_max_copyright_year(html: &str) -> Option<u16> {
+    let lower = html.to_ascii_lowercase();
+    let mut newest: Option<u16> = None;
+    for marker in ["copyright", "&copy;", "\u{00a9}"] {
+        let mut offset = 0usize;
+        while let Some(pos) = lower[offset..].find(marker) {
+            let start = offset + pos + marker.len();
+            let end = (start + 48).min(lower.len());
+            let slice = &lower[start..end];
+            for tok in slice.split(|c: char| !c.is_ascii_digit()) {
+                if tok.len() == 4 {
+                    if let Ok(yr) = tok.parse::<u16>() {
+                        if (1995..=2035).contains(&yr) {
+                            newest = Some(newest.map_or(yr, |prev| prev.max(yr)));
+                        }
+                    }
+                }
+            }
+            offset = start;
+        }
+    }
+    newest
 }
 
 // =========================================================================
@@ -544,6 +751,7 @@ pub struct UpnpGatewayInfo {
     pub server_service: Option<ObservedService>,
     pub manufacturer: Option<String>,
     pub model_name: Option<String>,
+    pub kernel_version: Option<String>,
     pub forwarded_ports: Vec<UpnpPortForward>,
 }
 
@@ -595,6 +803,7 @@ fn probe_gateway_upnp(gateway_ip: Ipv4Addr, timeout: Duration) -> Option<UpnpGat
     let mut info = UpnpGatewayInfo::default();
     if let Some(srv) = &server_hdr {
         info.server_service = parse_upnp_server_header(srv);
+        info.kernel_version = extract_linux_kernel_version(srv);
     }
 
     // SSRF guardrail: ONLY fetch LOCATION XML if it points to the exact private gateway IP!
@@ -625,12 +834,396 @@ fn probe_gateway_upnp(gateway_ip: Ipv4Addr, timeout: Duration) -> Option<UpnpGat
     if info.server_service.is_none()
         && info.manufacturer.is_none()
         && info.model_name.is_none()
+        && info.kernel_version.is_none()
         && info.forwarded_ports.is_empty()
     {
         None
     } else {
         Some(info)
     }
+}
+
+/// Extract an embedded Linux kernel version (`2.6.36`, `3.10.14`, `4.14.180`) from a UPnP/SSDP
+/// `SERVER:` banner such as `Linux/2.6.36 UPnP/1.1 MiniUPnPd/1.9`.
+pub fn extract_linux_kernel_version(server: &str) -> Option<String> {
+    let lower = server.to_ascii_lowercase();
+    let idx = lower.find("linux/")?;
+    extract_banner_version(&server[idx + 6..])
+}
+
+// =========================================================================
+// 7. Pure-Rust HTTPS TLS & X.509 Certificate Fossil Probe (`:443` / `:8443`)
+// =========================================================================
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TlsFossilInfo {
+    pub legacy_signals: Vec<String>,
+    pub cert_not_before_year: Option<u16>,
+}
+
+fn probe_tls_fossils(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<TlsFossilInfo> {
+    if !is_private_home_ipv4(ip) {
+        return None;
+    }
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let ch = build_tls_probe_client_hello();
+    stream.write_all(&ch).ok()?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let max_read = 16 * 1024;
+    while raw.len() < max_read {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() >= 1024 && has_tls_server_hello_done_or_cert(&raw) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if raw.len() < 5 || raw[0] != 0x16 {
+        return None;
+    }
+    Some(parse_tls_server_records(&raw))
+}
+
+fn build_tls_probe_client_hello() -> Vec<u8> {
+    // Minimal RFC 5246 TLS 1.2 ClientHello offering modern + legacy RSA/ECDHE ciphers
+    // so both modern routers and 2008 OpenSSL 0.9.8 boxes respond with ServerHello + Certificate.
+    let ciphers: &[u16] = &[
+        0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+        0x009C, // TLS_RSA_WITH_AES_128_GCM_SHA256
+        0x002F, // TLS_RSA_WITH_AES_128_CBC_SHA
+        0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
+        0x000A, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+    ];
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&[0x03, 0x03]); // Client version TLS 1.2
+    body.extend_from_slice(&[0x48; 32]); // Deterministic non-secret client random
+    body.push(0x00); // Session ID length = 0
+    body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
+    for c in ciphers {
+        body.extend_from_slice(&c.to_be_bytes());
+    }
+    body.extend_from_slice(&[0x01, 0x00]); // Compression methods: null
+
+    let mut hs = Vec::with_capacity(4 + body.len());
+    hs.push(0x01); // HandshakeType::ClientHello
+    let blen = body.len();
+    hs.extend_from_slice(&[(blen >> 16) as u8, (blen >> 8) as u8, blen as u8]);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.push(0x16); // ContentType::Handshake
+    rec.extend_from_slice(&[0x03, 0x01]); // Record version TLS 1.0 for max backwards compat
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+fn has_tls_server_hello_done_or_cert(raw: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut saw_cert = false;
+    while pos + 5 <= raw.len() {
+        let ctype = raw[pos];
+        let rlen = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+        pos += 5;
+        if pos + rlen > raw.len() {
+            break;
+        }
+        if ctype == 0x16 {
+            let mut hpos = pos;
+            let rend = pos + rlen;
+            while hpos + 4 <= rend {
+                let htype = raw[hpos];
+                let hlen = ((raw[hpos + 1] as usize) << 16)
+                    | ((raw[hpos + 2] as usize) << 8)
+                    | (raw[hpos + 3] as usize);
+                if htype == 0x0B && hpos + 4 + hlen <= rend {
+                    saw_cert = true;
+                }
+                if htype == 0x0E {
+                    return true;
+                }
+                hpos = match hpos.checked_add(4 + hlen) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
+        pos += rlen;
+    }
+    saw_cert
+}
+
+/// Parse TLS Handshake records (`ServerHello` + leaf `Certificate`) to detect TLS 1.0/1.1,
+/// SHA-1/MD5 certificate signatures, RSA-1024 keys, and certificate `notBefore` year.
+pub fn parse_tls_server_records(raw: &[u8]) -> TlsFossilInfo {
+    let mut info = TlsFossilInfo::default();
+    let mut handshake_stream = Vec::new();
+    let mut pos = 0usize;
+    while pos + 5 <= raw.len() {
+        let ctype = raw[pos];
+        let rlen = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+        pos += 5;
+        let end = (pos + rlen).min(raw.len());
+        if ctype == 0x16 {
+            handshake_stream.extend_from_slice(&raw[pos..end]);
+        }
+        pos = end;
+        if handshake_stream.len() >= 16 * 1024 {
+            break;
+        }
+    }
+
+    let mut hpos = 0usize;
+    while hpos + 4 <= handshake_stream.len() {
+        let htype = handshake_stream[hpos];
+        let hlen = ((handshake_stream[hpos + 1] as usize) << 16)
+            | ((handshake_stream[hpos + 2] as usize) << 8)
+            | (handshake_stream[hpos + 3] as usize);
+        hpos += 4;
+        if hpos + hlen > handshake_stream.len() {
+            break;
+        }
+        let body = &handshake_stream[hpos..hpos + hlen];
+        if htype == 0x02 && body.len() >= 2 {
+            // ServerHello negotiated version
+            match (body[0], body[1]) {
+                (0x03, 0x00) | (0x03, 0x01) => push_unique_signal(&mut info.legacy_signals, "tls_1_0"),
+                (0x03, 0x02) => push_unique_signal(&mut info.legacy_signals, "tls_1_1"),
+                _ => {}
+            }
+        } else if htype == 0x0B && body.len() >= 6 {
+            // Certificate message: 3-byte total list len, then 3-byte first cert len + DER bytes
+            let cert_len =
+                ((body[3] as usize) << 16) | ((body[4] as usize) << 8) | (body[5] as usize);
+            if 6 + cert_len <= body.len() {
+                let cert_der = &body[6..6 + cert_len];
+                let cert_info = parse_x509_cert_fossils(cert_der);
+                for sig in cert_info.legacy_signals {
+                    push_unique_signal(&mut info.legacy_signals, &sig);
+                }
+                if info.cert_not_before_year.is_none() {
+                    info.cert_not_before_year = cert_info.cert_not_before_year;
+                }
+            }
+        }
+        hpos += hlen;
+    }
+    info
+}
+
+/// Minimal bounds-checked DER X.509 certificate fossil inspector (zero `unsafe`, zero panics):
+/// detects MD5/SHA-1 signatures, RSA-1024 keys, and `notBefore` year.
+pub fn parse_x509_cert_fossils(der: &[u8]) -> TlsFossilInfo {
+    let mut info = TlsFossilInfo::default();
+    let Some((0x30, cert_seq, _)) = read_der_tlv(der) else {
+        return info;
+    };
+    let Some((0x30, tbs, _)) = read_der_tlv(cert_seq) else {
+        return info;
+    };
+
+    let mut cur = tbs;
+    // Optional [0] EXPLICIT version
+    if let Some((0xA0, _, rest)) = read_der_tlv(cur) {
+        cur = rest;
+    }
+    // serialNumber
+    let Some((_, _, rest)) = read_der_tlv(cur) else {
+        return info;
+    };
+    cur = rest;
+    // signature AlgorithmIdentifier SEQUENCE
+    let Some((0x30, sig_alg, rest)) = read_der_tlv(cur) else {
+        return info;
+    };
+    cur = rest;
+    if let Some((0x06, oid, _)) = read_der_tlv(sig_alg) {
+        // 1.2.840.113549.1.1.4 = md5WithRSAEncryption
+        if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04] {
+            push_unique_signal(&mut info.legacy_signals, "cert_md5");
+        }
+        // 1.2.840.113549.1.1.5 = sha1WithRSAEncryption, 1.2.840.10045.4.1 = ecdsa-with-SHA1
+        if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]
+            || oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]
+        {
+            push_unique_signal(&mut info.legacy_signals, "cert_sha1");
+        }
+    }
+    // issuer
+    let Some((_, _, rest)) = read_der_tlv(cur) else {
+        return info;
+    };
+    cur = rest;
+    // validity SEQUENCE { notBefore, notAfter }
+    let Some((0x30, validity, rest)) = read_der_tlv(cur) else {
+        return info;
+    };
+    cur = rest;
+    if let Some((tag, nb_bytes, _)) = read_der_tlv(validity) {
+        info.cert_not_before_year = parse_asn1_time_year(tag, nb_bytes);
+    }
+    // subject
+    let Some((_, _, rest)) = read_der_tlv(cur) else {
+        return info;
+    };
+    cur = rest;
+    // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+    if let Some((0x30, spki, _)) = read_der_tlv(cur) {
+        if let Some((0x30, alg_seq, spki_rest)) = read_der_tlv(spki) {
+            // 1.2.840.113549.1.1.1 = rsaEncryption
+            let is_rsa = read_der_tlv(alg_seq)
+                .is_some_and(|(t, oid, _)| {
+                    t == 0x06 && oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+                });
+            if is_rsa {
+                if let Some((0x03, bit_str, _)) = read_der_tlv(spki_rest) {
+                    // First byte of BIT STRING is unused-bits count (must be 0)
+                    if bit_str.len() > 2 && bit_str[0] == 0 {
+                        if let Some((0x30, rsa_pub, _)) = read_der_tlv(&bit_str[1..]) {
+                            if let Some((0x02, modulus, _)) = read_der_tlv(rsa_pub) {
+                                let trimmed = modulus.strip_prefix(&[0x00]).unwrap_or(modulus);
+                                if !trimmed.is_empty() && trimmed.len() <= 128 {
+                                    push_unique_signal(&mut info.legacy_signals, "cert_rsa_1024");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    info
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    let first_len = input[1];
+    let (len, header_len) = if (first_len & 0x80) == 0 {
+        (first_len as usize, 2usize)
+    } else {
+        let count = (first_len & 0x7F) as usize;
+        if count == 0 || count > 3 || 2 + count > input.len() {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + count] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + count)
+    };
+    let end = header_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[header_len..end], &input[end..]))
+}
+
+fn parse_asn1_time_year(tag: u8, bytes: &[u8]) -> Option<u16> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    match tag {
+        // UTCTime: YYMMDD... (RFC 5280: >=50 -> 19xx, <50 -> 20xx)
+        0x17 if s.len() >= 6 => {
+            let yy: u16 = s[0..2].parse().ok()?;
+            let yr = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (1995..=2035).contains(&yr).then_some(yr)
+        }
+        // GeneralizedTime: YYYYMMDD...
+        0x18 if s.len() >= 8 => {
+            let yr: u16 = s[0..4].parse().ok()?;
+            (1995..=2035).contains(&yr).then_some(yr)
+        }
+        _ => None,
+    }
+}
+
+// =========================================================================
+// 8. Legacy Router Protocol Exposure (SMBv1 :445, TR-069 :7547, FTP :21)
+// =========================================================================
+
+fn probe_smbv1(ip: Ipv4Addr, timeout: Duration) -> bool {
+    if !is_private_home_ipv4(ip) {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from((ip, 445)), timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    // Standard 47-byte NetBIOS + SMBv1-only SMB_COM_NEGOTIATE (`NT LM 0.12`)
+    const SMBV1_NEGOTIATE: &[u8] = &[
+        0x00, 0x00, 0x00, 0x2F, // NetBIOS session length = 47
+        0xFF, b'S', b'M', b'B', // SMBv1 magic
+        0x72, // SMB_COM_NEGOTIATE
+        0x00, 0x00, 0x00, 0x00, // Status
+        0x18, // Flags
+        0x53, 0xC8, // Flags2
+        0x00, 0x00, // PIDHigh
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Signature
+        0x00, 0x00, // Reserved
+        0x00, 0x00, // TID
+        0xFE, 0xFF, // PIDLow
+        0x00, 0x00, // UID
+        0x00, 0x00, // MID
+        0x00, // WordCount = 0
+        0x0C, 0x00, // ByteCount = 12
+        0x02, b'N', b'T', b' ', b'L', b'M', b' ', b'0', b'.', b'1', b'2', 0x00,
+    ];
+    if stream.write_all(SMBV1_NEGOTIATE).is_err() {
+        return false;
+    }
+    let mut resp = [0u8; 128];
+    let Ok(n) = stream.read(&mut resp) else {
+        return false;
+    };
+    parse_smbv1_negotiate_response(&resp[..n])
+}
+
+/// Return `true` when an SMB server accepts the SMBv1 (`NT LM 0.12`) dialect.
+pub fn parse_smbv1_negotiate_response(resp: &[u8]) -> bool {
+    // NetBIOS (4 bytes) + SMB header (32 bytes) + WordCount (1 byte) + DialectIndex (2 bytes) = 39 bytes
+    if resp.len() < 39 {
+        return false;
+    }
+    if &resp[4..8] != b"\xFFSMB" || resp[8] != 0x72 {
+        return false;
+    }
+    let status = u32::from_le_bytes([resp[9], resp[10], resp[11], resp[12]]);
+    let word_count = resp[36];
+    let dialect_idx = u16::from_le_bytes([resp[37], resp[38]]);
+    status == 0 && word_count >= 1 && dialect_idx != 0xFFFF
+}
+
+fn probe_tcp_port_open(ip: Ipv4Addr, port: u16, timeout: Duration) -> bool {
+    is_private_home_ipv4(ip)
+        && TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout).is_ok()
+}
+
+fn probe_ftp_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> bool {
+    if !is_private_home_ipv4(ip) {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut buf = [0u8; 128];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).trim_start().starts_with("220")
 }
 
 /// Parse a UPnP `SERVER:` header (`Linux/4.14 UPnP/1.1 MiniUPnPd/2.1`).

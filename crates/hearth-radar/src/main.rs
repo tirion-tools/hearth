@@ -213,6 +213,15 @@ fn print_plain_report(report: &hearth_radar::RadarReport, verbose: bool) {
             if let Some(fw) = &d.firmware_version {
                 println!("      Firmware: {fw}");
             }
+            if let Some(yr) = d.firmware_build_year {
+                println!("      Build/Cert Year: {yr}");
+            }
+            if let Some(k) = &d.kernel_version {
+                println!("      Kernel: Linux {k}");
+            }
+            if !d.legacy_signals.is_empty() {
+                println!("      Legacy signals: {}", d.legacy_signals.join(", "));
+            }
             if let Some(v) = &d.os_version {
                 println!(
                     "      OS: {} {v}",
