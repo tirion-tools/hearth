@@ -89,6 +89,10 @@ export async function inspectConsentFix(payloadObj) {
   return callJson("hearth_inspect_consentfix", JSON.stringify(payloadObj));
 }
 
+export async function inspectAitmLogin(payloadObj) {
+  return callJson("hearth_inspect_aitm_login", JSON.stringify(payloadObj));
+}
+
 export async function assessNavigation(url) {
   return callJson("hearth_assess_navigation", JSON.stringify({ url: String(url ?? "") }));
 }

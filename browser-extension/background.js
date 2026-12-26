@@ -7,6 +7,7 @@ import {
   assessCheckout,
   assessNavigation,
   assessWebRtc,
+  inspectAitmLogin,
   inspectCheckoutScript,
   inspectClipboard,
   inspectConsentFix,
@@ -293,6 +294,20 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const res = await inspectConsentFix({
           pasted_text: msg.pastedText || "",
           target_page_url: msg.pageUrl || senderUrl,
+        });
+        if (res?.blocked && res.alert) {
+          recordTabAlert(tabId, "danger", res.alert);
+        }
+        sendResponse(res);
+        return;
+      }
+      case "hearth_inspect_aitm_login": {
+        const res = await inspectAitmLogin({
+          page_url: msg.pageUrl || senderUrl,
+          page_title: msg.pageTitle || "",
+          visible_text: msg.visibleText || "",
+          has_password_input: Boolean(msg.hasPasswordInput),
+          has_otp_or_mfa_prompt: Boolean(msg.hasOtpOrMfaPrompt),
         });
         if (res?.blocked && res.alert) {
           recordTabAlert(tabId, "danger", res.alert);

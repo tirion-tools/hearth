@@ -263,6 +263,80 @@ const realPaypal = callJson(
 );
 assert.equal(realPaypal.verdict, "safe", "real paypal.com must stay quiet");
 
+// 7b. AiTM reverse-proxy login clone (Evilginx / Tycoon2FA) vs real Microsoft/Google sign-in
+const aitmClone = callJson(
+  "hearth_inspect_aitm_login",
+  JSON.stringify({
+    page_url: "https://office-signin-check.example/oauth2",
+    page_title: "Sign in to your account",
+    visible_text: "Microsoft account Sign in to your account. Approve sign in request in Open your Microsoft Authenticator.",
+    has_password_input: true,
+    has_otp_or_mfa_prompt: true,
+  })
+);
+assert.equal(aitmClone.blocked, true, "must block Evilginx Microsoft AiTM clone");
+assert.equal(aitmClone.impersonated_provider, "Microsoft");
+
+const realMsLogin = callJson(
+  "hearth_inspect_aitm_login",
+  JSON.stringify({
+    page_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    page_title: "Sign in to your account",
+    visible_text: "Microsoft account Sign in to your account. Open your Microsoft Authenticator.",
+    has_password_input: true,
+    has_otp_or_mfa_prompt: true,
+  })
+);
+assert.equal(realMsLogin.blocked, false, "must allow official login.microsoftonline.com");
+
+// 7c. PCI-DSS Payment Provider, E-Commerce Platform, & 3DS2 Compatibility Matrix (ZERO false positives!)
+const pciProviders = [
+  ["Stripe API", "https://www.craft-store.example/checkout", "https://api.stripe.com/v1/payment_methods"],
+  ["Stripe JS/CDN", "https://www.craft-store.example/checkout", "https://js.stripe.com/v3/"],
+  ["Stripe CDN", "https://www.craft-store.example/checkout", "https://b.stripecdn.com/checkout/v3/"],
+  ["Shopify Card Vault", "https://boutique.example/checkouts/cn/123", "https://deposit.us.shopifycs.com/sessions"],
+  ["Shopify Shop Pay", "https://boutique.example/checkouts/cn/123", "https://shop.app/pay/session"],
+  ["Shopify CDN", "https://boutique.myshopify.com/checkout", "https://cdn.shopifycdn.com/s/files/checkout.js"],
+  ["Etsy Checkout", "https://www.etsy.com/checkout", "https://www.etsystatic.com/ac/checkout/bundle.js"],
+  ["Etsy via Adyen", "https://www.etsy.com/checkout", "https://checkoutshopper-live.adyen.com/checkoutshopper/v1/payments"],
+  ["PayPal / Braintree", "https://www.store.example/pay", "https://payments.braintree-api.com/graphql"],
+  ["Square", "https://www.bakery.example/checkout", "https://pci-connect.squareup.com/v2/card-nonce"],
+  ["Klarna", "https://www.store.example/checkout", "https://x.klarnacdn.net/kp/lib/v1/api.js"],
+  ["BigCommerce", "https://shop.example/checkout", "https://checkout-sdk.bigcommerce.com/v1/loader.js"],
+  ["WooCommerce", "https://shop.example/checkout", "https://payments.woocommerce.com/v1/tokens"],
+  ["Squarespace", "https://studio.example/checkout", "https://static1.sqspcdn.com/checkout.js"],
+  ["Wix", "https://studio.example/checkout", "https://static.wixstatic.com/checkout.js"],
+  ["Amazon Pay", "https://www.store.example/checkout", "https://static-na.payments-amazon.com/checkout.js"],
+  ["Spreedly Vault", "https://www.store.example/checkout", "https://core.spreedly.com/v1/payment_methods.json"],
+  ["Very Good Security", "https://www.store.example/checkout", "https://tnt123.live.verygoodvault.com/post"],
+  ["Basis Theory", "https://www.store.example/checkout", "https://api.basistheory.com/tokenize"],
+  ["CardinalCommerce 3DS2", "https://www.store.example/checkout", "https://songbird.cardinalcommerce.com/cardinalcruise/v1/songbird.js"],
+  ["Forter Fraud", "https://www.store.example/checkout", "https://cdn3.forter.com/script.js"],
+  ["Signifyd Fraud", "https://www.store.example/checkout", "https://cdn-scripts.signifyd.com/api/script-tag.js"],
+  ["Riskified Fraud", "https://www.store.example/checkout", "https://beacon.riskified.com/"],
+  ["Sift Fraud", "https://www.store.example/checkout", "https://cdn.siftscience.com/s.js"],
+  ["Kount Fraud", "https://www.store.example/checkout", "https://ssl.kount.net/collect/sdk"],
+];
+for (const [label, pageUrl, destUrl] of pciProviders) {
+  const ck = callJson(
+    "hearth_assess_checkout",
+    JSON.stringify({
+      page_url: pageUrl,
+      destination_url: destUrl,
+      payload: "card=4111-1111-1111-1111",
+      card_digits: ["4111111111111111"],
+      recent_card_read: true,
+      crypto_used_after_card_read: true,
+    })
+  );
+  assert.equal(ck.should_block, false, `PCI provider ${label} (${destUrl}) must NEVER be blocked`);
+  const rd = callJson(
+    "hearth_assess_card_reader",
+    JSON.stringify({ page_url: pageUrl, script_url: destUrl })
+  );
+  assert.equal(rd.suspicious, false, `PCI provider script ${label} (${destUrl}) must NEVER be flagged`);
+}
+
 // 8. Latency check (100 warmed navigation + checkout calls)
 const t0 = performance.now();
 for (let i = 0; i < 100; i++) {

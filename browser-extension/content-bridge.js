@@ -10,6 +10,7 @@
   let fakeCaptchaWarned = false;
   let iframeSwapWarned = false;
   let bitbWarned = false;
+  let aitmWarned = false;
   let scarewareWarned = false;
   let activeBannerHost = null;
   const displayedAlertKeys = new Set();
@@ -178,6 +179,71 @@
 
       if (action === "sensitive_form_active") {
         sensitivePage = true;
+        return;
+      }
+
+      if (action === "storage_exfil_blocked") {
+        const alert = {
+          title: "Blocked hidden card stashing on this checkout",
+          summary:
+            "A script tried to save your payment card data into browser storage or cookies (a trick skimmers use to steal your card after checkout finishes).",
+          action: "Do not complete checkout here. Close this tab or pay with PayPal or Apple Pay.",
+          technical_detail: `sink=${payload?.sink || "storage"} key=${payload?.key || ""}`,
+        };
+        showBanner("danger", alert);
+        ext.runtime.sendMessage({ type: "hearth_local_skimmer_block", alert }).catch(() => {});
+        return;
+      }
+
+      if (action === "webtransport_blocked") {
+        const alert = {
+          title: "Blocked a hidden WebTransport channel on this checkout",
+          summary:
+            "A script tried to open a covert HTTP/3 WebTransport connection to an unrecognized server while payment card fields were active.",
+          action: "Do not complete checkout here. Close this tab or use PayPal or Apple Pay.",
+          technical_detail: `webtransport_dest=${payload?.destinationUrl || ""}`,
+        };
+        showBanner("danger", alert);
+        ext.runtime.sendMessage({ type: "hearth_local_skimmer_block", alert }).catch(() => {});
+        return;
+      }
+
+      if (action === "dns_exfil_blocked") {
+        const alert = {
+          title: "Blocked a covert DNS or prefetch card leak on this checkout",
+          summary:
+            "A script tried to encode data into a long subdomain prefetch or resource tag to an unrecognized server during checkout.",
+          action: "Do not complete checkout here. Close this tab.",
+          technical_detail: `dns_exfil_url=${payload?.destinationUrl || ""}`,
+        };
+        showBanner("danger", alert);
+        ext.runtime.sendMessage({ type: "hearth_local_skimmer_block", alert }).catch(() => {});
+        return;
+      }
+
+      if (action === "worker_exfil_blocked") {
+        const alert = {
+          title: "Blocked a hidden background Worker skimmer on this checkout",
+          summary:
+            "A script tried to pass card data to a hidden background Web Worker to bypass browser security checks.",
+          action: "Do not complete checkout here. Close this tab or pay with PayPal or Apple Pay.",
+          technical_detail: `worker_dest=${payload?.destinationUrl || "postMessage"}`,
+        };
+        showBanner("danger", alert);
+        ext.runtime.sendMessage({ type: "hearth_local_skimmer_block", alert }).catch(() => {});
+        return;
+      }
+
+      if (action === "service_worker_blocked") {
+        const alert = {
+          title: "Blocked a third-party Service Worker install during checkout",
+          summary:
+            "An external script tried to install a persistent background Service Worker while payment fields were active.",
+          action: "Do not complete checkout here. Close this tab.",
+          technical_detail: `sw_script=${payload?.scriptUrl || ""} caller=${payload?.caller || ""}`,
+        };
+        showBanner("danger", alert);
+        ext.runtime.sendMessage({ type: "hearth_local_skimmer_block", alert }).catch(() => {});
         return;
       }
     } catch {
@@ -412,7 +478,14 @@
             "js.stripe.com",
             "checkoutshopper-live.adyen.com",
             "assets.braintreegateway.com",
+            "deposit.us.shopifycs.com",
+            "checkout.shopifycs.com",
+            "web.squarecdn.com",
           ]);
+          // Legitimate payment providers (Stripe, PayPal, Adyen) intentionally use hidden helper
+          // iframes for 3DS2, hCaptcha, controller buses, and fraud metrics. Never flag those!
+          const BENIGN_HIDDEN_IFRAME_PATHS =
+            /(controller|m-outer|hcaptcha|three-ds|3ds|authorize-with-url|metrics|fingerprint|inner-bridge|px\.html|pixel)/i;
           const iframes = document.querySelectorAll("iframe[src]");
           for (const frame of iframes) {
             const rawSrc = String(frame.getAttribute("src") || "");
@@ -423,24 +496,34 @@
               continue;
             }
             const host = parsed.hostname.toLowerCase();
+            const pathLower = parsed.pathname.toLowerCase();
+            if (BENIGN_HIDDEN_IFRAME_PATHS.test(pathLower)) continue;
             const isLegitPayFrame =
               (parsed.protocol === "https:" || parsed.protocol === "http:") &&
               (LEGIT_PAYMENT_IFRAME_HOSTS.has(host) ||
                 ((host === "paypal.com" || host.endsWith(".paypal.com")) &&
-                  parsed.pathname.toLowerCase().startsWith("/smart/buttons")));
+                  pathLower.startsWith("/smart/buttons")));
             if (isLegitPayFrame) {
               const cs = getComputedStyle(frame);
+              const rect = frame.getBoundingClientRect();
+              const offscreen =
+                rect.right <= -50 ||
+                rect.bottom <= -50 ||
+                rect.left > window.innerWidth + 200 ||
+                Math.abs(rect.left) > 3000;
               const hidden =
                 cs.display === "none" ||
                 cs.visibility === "hidden" ||
                 Number(cs.opacity) === 0 ||
-                (frame.offsetWidth === 0 && frame.offsetHeight === 0);
+                cs.pointerEvents === "none" ||
+                (frame.offsetWidth === 0 && frame.offsetHeight === 0) ||
+                offscreen;
               if (hidden) {
                 iframeSwapWarned = true;
                 showBanner("danger", {
-                  title: "Warning — Hidden payment form swap detected on this checkout",
+                  title: "Warning: Hidden payment form swap detected on this checkout",
                   summary:
-                    "This page hid its real payment provider frame and placed a separate credit card form on top — a classic credit card skimmer trick.",
+                    "This page hid or moved its real payment provider frame offscreen and placed a separate credit card form on top, which is a classic credit card skimmer trick.",
                   action: "Do not enter your card number here. Close this tab or call the store.",
                   technical_detail: `hidden_payment_iframe=${parsed.origin}${parsed.pathname}`.slice(
                     0,
@@ -449,6 +532,32 @@
                 });
                 break;
               }
+            }
+          }
+        }
+      }
+
+      // 1b. Speculation Rules exfil check on active checkout pages
+      if (sensitivePage && window.top === window) {
+        const specScripts = document.querySelectorAll('script[type="speculationrules"]');
+        for (const s of specScripts) {
+          const raw = (s.textContent || "").slice(0, 8192);
+          const urls = raw.match(/https?:\/\/[^"'\s]+/gi) || [];
+          for (const u of urls) {
+            try {
+              const dest = new URL(u, location.href);
+              if (dest.hostname.toLowerCase() !== location.hostname.toLowerCase()) {
+                const alert = {
+                  title: "Caution: External Speculation Rules prefetch detected on checkout",
+                  summary: `This checkout page contains background prefetch rules pointing to ${dest.hostname}.`,
+                  action: "Verify the site address carefully or pay using PayPal or Apple Pay.",
+                  technical_detail: `speculationrules_host=${dest.hostname}`,
+                };
+                showBanner("caution", alert);
+                break;
+              }
+            } catch {
+              // ignore
             }
           }
         }
@@ -479,12 +588,12 @@
         }
       }
 
-      // 3. Tech-support scareware DOM check (catches fake Defender/Apple virus screens even before fullscreen click).
+      // 3. Tech-support scareware DOM check (catches fake Defender/Apple/Hearth virus screens even before fullscreen click).
       if (!scarewareWarned && window.top === window) {
         const text = (document.body.innerText || "").slice(0, 12000);
         if (
           text.length >= 60 &&
-          /(windows defender|microsoft support|apple security|apple support|trojan spyware|computer has been blocked)/i.test(
+          /(windows defender|microsoft support|apple security|apple support|tirion hearth|hearth support|trojan spyware|computer has been blocked)/i.test(
             text
           )
         ) {
@@ -499,6 +608,35 @@
             });
             if (res?.blocked && res.alert) {
               scarewareWarned = true;
+              showBanner("danger", res.alert);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      // 3b. AiTM reverse-proxy login clone check (Evilginx / Tycoon2FA phishing pages mimicking Microsoft/Google/Apple/Okta/PayPal)
+      if (!aitmWarned && window.top === window) {
+        const hasPassword = Boolean(document.querySelector('input[type="password"]'));
+        const text = (document.body.innerText || "").slice(0, 12000);
+        const hasOtp =
+          Boolean(document.querySelector('input[autocomplete="one-time-code"]')) ||
+          /(authenticator|verification code|approve sign in|2-step verification|okta verify)/i.test(
+            text
+          );
+        if (hasPassword || hasOtp) {
+          try {
+            const res = await ext.runtime.sendMessage({
+              type: "hearth_inspect_aitm_login",
+              pageUrl: location.href,
+              pageTitle: document.title || "",
+              visibleText: text,
+              hasPasswordInput: hasPassword,
+              hasOtpOrMfaPrompt: hasOtp,
+            });
+            if (res?.blocked && res.alert) {
+              aitmWarned = true;
               showBanner("danger", res.alert);
             }
           } catch {

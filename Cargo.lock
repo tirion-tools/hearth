@@ -455,7 +455,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hearth-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "clap",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-guard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "hearth-intel",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-intel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-radar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "clap",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-selfdefense"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "libc",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-vault"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "directories",
