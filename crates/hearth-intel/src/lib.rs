@@ -27,7 +27,10 @@ pub use advisory::{
     AdvisoryUrgency, DeviceFingerprint, InstalledSoftware, ObservedService, RadarFinding,
     UpnpPortForward, builtin_baseline_feed, evaluate_devices,
 };
-pub use openwrt::{OPENWRT_QUICK_START_URL, OpenWrtUpgradeGuide, lookup_openwrt_upgrade};
+pub use openwrt::{
+    DDWRT_DATABASE_URL, DDWRT_INSTALL_GUIDE_URL, DDWRT_LATEST_BUILDS_URL, FirmwareUpgradeGuide,
+    OPENWRT_QUICK_START_URL, OpenWrtUpgradeGuide, lookup_firmware_upgrade, lookup_openwrt_upgrade,
+};
 pub use blocklist::{
     Blocklist, BlocklistBuilder, BlocklistError, BlocklistHit, Category, SIGNATURE_DOMAIN,
 };

@@ -325,8 +325,9 @@ pub fn evaluate_devices(devices: &[DeviceFingerprint], feed: &AdvisoryFeed) -> V
             };
             if let Some(owrt) = guide {
                 let mut tip = format!(
-                    "Good news: your {} supports official OpenWrt firmware for long-term security updates. Download firmware: {} | Model How-To guide: {} | Beginner flashing guide: {}",
+                    "Good news: your {} supports {} firmware for extended security updates. Firmware database/download: {} | Model How-To guide: {} | Beginner flashing guide: {}",
                     owrt.matched_device,
+                    owrt.firmware_project,
                     owrt.firmware_selector_url,
                     owrt.device_howto_url,
                     owrt.quick_start_url

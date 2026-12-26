@@ -457,6 +457,8 @@ pub fn parse_http_response(raw: &str, port: u16) -> Option<HttpFingerprint> {
 
     if clue_lower.contains("openwrt") || clue_lower.contains("luci") {
         fp.inferred_os_family = Some("openwrt".to_string());
+    } else if clue_lower.contains("dd-wrt") || clue_lower.contains("ddwrt") {
+        fp.inferred_os_family = Some("ddwrt".to_string());
     }
 
     for (needle, vendor) in [

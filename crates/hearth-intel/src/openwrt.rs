@@ -9,23 +9,36 @@ use crate::advisory::DeviceFingerprint;
 
 /// Official OpenWrt beginner flashing guide.
 pub const OPENWRT_QUICK_START_URL: &str = "https://openwrt.org/docs/guide-quick-start/start";
+/// Official DD-WRT Router Database URL.
+pub const DDWRT_DATABASE_URL: &str = "https://dd-wrt.com/support/router-database/";
+/// Official DD-WRT general installation how-to guide.
+pub const DDWRT_INSTALL_GUIDE_URL: &str = "https://wiki.dd-wrt.com/wiki/index.php/Installation";
+/// Official DD-WRT latest builds archive (newer than the legacy router database listings).
+pub const DDWRT_LATEST_BUILDS_URL: &str =
+    "https://download1.dd-wrt.com/dd-wrtv2/downloads/betas/";
 
-/// Actionable OpenWrt firmware download & step-by-step flashing guide attached to router findings
-/// whenever the user's detected router hardware is supported by official OpenWrt.
+fn default_firmware_project() -> String {
+    "OpenWrt".to_string()
+}
+
+/// Actionable OpenWrt (preferred) or DD-WRT (fallback for Broadcom routers unsupported by OpenWrt)
+/// firmware download & step-by-step flashing guide attached to router findings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenWrtUpgradeGuide {
-    /// Human-readable OpenWrt-supported router name (e.g. `"Zbtlink ZBT-WE826"`).
+    /// Firmware project name (`"OpenWrt"` or `"DD-WRT"`).
+    #[serde(default = "default_firmware_project")]
+    pub firmware_project: String,
+    /// Human-readable supported router name (e.g. `"Zbtlink ZBT-WE826"` or `"NETGEAR Nighthawk R7000"`).
     pub matched_device: String,
-    /// Official OpenWrt Firmware Selector profile ID (e.g. `"zbtlink_zbt-we826-16m"`).
+    /// Official profile ID (`"zbtlink_zbt-we826-16m"` for OpenWrt, `"ddwrt-netgear-r7000"` for DD-WRT).
     pub profile_id: String,
-    /// Official OpenWrt target/subtarget (e.g. `"ramips/mt7620"`).
+    /// Official target/platform (`"ramips/mt7620"` for OpenWrt, `"broadcom"` for DD-WRT).
     pub target: String,
-    /// Direct link to `firmware-selector.openwrt.org` pre-selected to this hardware profile
-    /// (automatically opens the latest stable OpenWrt release).
+    /// Direct link to `firmware-selector.openwrt.org` or `dd-wrt.com/support/router-database/`.
     pub firmware_selector_url: String,
-    /// Link to the official OpenWrt Table of Hardware / device install guide.
+    /// Link to the official device-specific install how-to page.
     pub device_howto_url: String,
-    /// Link to the official OpenWrt Quick Start flashing guide for beginners.
+    /// Link to the official beginner flashing guide.
     pub quick_start_url: String,
     /// Hardware revision / flash-size safety warning when multiple board variants exist.
     #[serde(default)]
@@ -33,6 +46,9 @@ pub struct OpenWrtUpgradeGuide {
     /// Concise plain-English flashing checklist.
     pub flash_steps: Vec<String>,
 }
+
+/// Alias for [`OpenWrtUpgradeGuide`] representing either an OpenWrt or DD-WRT firmware upgrade path.
+pub type FirmwareUpgradeGuide = OpenWrtUpgradeGuide;
 
 struct OpenWrtEntry {
     /// Lowercase vendor hint required if `Some(...)` (prevents cross-brand model collisions).
@@ -638,15 +654,263 @@ const OPENWRT_CATALOG: &[OpenWrtEntry] = &[
     },
 ];
 
-/// Look up whether a discovered router has a verified official OpenWrt firmware image and
-/// installation guide. Returns `None` if the device is already running OpenWrt or has no
-/// high-confidence match in the catalog.
+struct DdWrtEntry {
+    vendor_hint: Option<&'static str>,
+    model_token: &'static str,
+    display_name: &'static str,
+    profile_id: &'static str,
+    wiki_url: &'static str,
+    revision_warning: Option<&'static str>,
+}
+
+/// Curated DD-WRT fallback catalog for popular Broadcom and legacy consumer routers that lack
+/// full official OpenWrt Wi-Fi support but are actively supported by DD-WRT.
+const DDWRT_CATALOG: &[DdWrtEntry] = &[
+    // Netgear Nighthawk Broadcom series
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r7000p",
+        display_name: "NETGEAR Nighthawk R7000P",
+        profile_id: "ddwrt-netgear-r7000p",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Netgear_R7000",
+        revision_warning: Some("Confirm you download the R7000P image (not plain R7000) and flash the initial factory-to-ddwrt.chk file first."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r7000",
+        display_name: "NETGEAR Nighthawk R7000",
+        profile_id: "ddwrt-netgear-r7000",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Netgear_R7000",
+        revision_warning: Some("Flash the initial factory-to-ddwrt.chk file via the Netgear firmware page first, then upgrade to the latest .bin build."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r6400",
+        display_name: "NETGEAR R6400",
+        profile_id: "ddwrt-netgear-r6400",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Netgear_R6400",
+        revision_warning: Some("Check the bottom sticker for v1 vs v2 before downloading because v1 and v2 use different images."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r6700",
+        display_name: "NETGEAR Nighthawk R6700",
+        profile_id: "ddwrt-netgear-r6700",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Netgear",
+        revision_warning: Some("Check the bottom sticker for exact revision (v1 vs v3) before downloading; v2 is not Broadcom."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r6900",
+        display_name: "NETGEAR Nighthawk R6900",
+        profile_id: "ddwrt-netgear-r6900",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Netgear",
+        revision_warning: Some("Check the bottom sticker for v1 vs R6900P before selecting the image."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r7900",
+        display_name: "NETGEAR Nighthawk X6 R7900",
+        profile_id: "ddwrt-netgear-r7900",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Netgear",
+        revision_warning: Some("Verify R7900 vs R7900P on the bottom sticker before downloading."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r8000",
+        display_name: "NETGEAR Nighthawk X6 R8000",
+        profile_id: "ddwrt-netgear-r8000",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Netgear_R8000",
+        revision_warning: Some("Verify R8000 vs R8000P on the bottom sticker and use the initial factory-to-ddwrt.chk file first."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "r8500",
+        display_name: "NETGEAR Nighthawk X8 R8500",
+        profile_id: "ddwrt-netgear-r8500",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Netgear",
+        revision_warning: None,
+    },
+    // ASUS Broadcom routers
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac68u",
+        display_name: "ASUS RT-AC68U",
+        profile_id: "ddwrt-asus-rt-ac68u",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Asus_RT-AC68U",
+        revision_warning: Some("Check hardware revision (A1/A2/B1/C1/E1) on the bottom sticker before flashing."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac66u",
+        display_name: "ASUS RT-AC66U",
+        profile_id: "ddwrt-asus-rt-ac66u",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Asus_RT-AC66U",
+        revision_warning: Some("Confirm RT-AC66U (MIPS) vs RT-AC66U_B1 (ARM) on the bottom sticker because they use different images."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac87u",
+        display_name: "ASUS RT-AC87U",
+        profile_id: "ddwrt-asus-rt-ac87u",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Asus",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac88u",
+        display_name: "ASUS RT-AC88U",
+        profile_id: "ddwrt-asus-rt-ac88u",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Asus",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac3100",
+        display_name: "ASUS RT-AC3100",
+        profile_id: "ddwrt-asus-rt-ac3100",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Asus",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac3200",
+        display_name: "ASUS RT-AC3200",
+        profile_id: "ddwrt-asus-rt-ac3200",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Asus",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-ac5300",
+        display_name: "ASUS RT-AC5300",
+        profile_id: "ddwrt-asus-rt-ac5300",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#Asus",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-n66u",
+        display_name: "ASUS RT-N66U",
+        profile_id: "ddwrt-asus-rt-n66u",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Asus_RT-N66U",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "rt-n16",
+        display_name: "ASUS RT-N16",
+        profile_id: "ddwrt-asus-rt-n16",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Asus_RT-N16",
+        revision_warning: None,
+    },
+    // Linksys Broadcom routers (including 2008-era WRT54G/GL/GS classics)
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "wrt54gl",
+        display_name: "Linksys WRT54GL",
+        profile_id: "ddwrt-linksys-wrt54gl",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_WRT54GL",
+        revision_warning: Some("Flash the mini_generic initial build first over Ethernet before upgrading to the standard build. Note that WRT54GL is 802.11g-only; replacing with a modern OpenWrt router is still recommended."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "wrt54gs",
+        display_name: "Linksys WRT54GS",
+        profile_id: "ddwrt-linksys-wrt54gs",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_WRT54G/GL/GS/GX",
+        revision_warning: Some("Check the exact hardware version (v1 through v7) on the bottom sticker; v5-v7 have tiny 2MB flash and require the micro build. Replacing with a modern OpenWrt router is strongly recommended."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "wrt54g",
+        display_name: "Linksys WRT54G",
+        profile_id: "ddwrt-linksys-wrt54g",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_WRT54G/GL/GS/GX",
+        revision_warning: Some("Check the exact hardware version (v1 through v8) on the bottom sticker; v5-v8 require the micro build and v7 is unsupported. Replacing with a modern OpenWrt router is strongly recommended."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "e4200",
+        display_name: "Linksys E4200",
+        profile_id: "ddwrt-linksys-e4200",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_E4200",
+        revision_warning: Some("Only E4200 v1 (Broadcom) is supported by DD-WRT; E4200 v2 uses Marvell hardware."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "ea6400",
+        display_name: "Linksys EA6400",
+        profile_id: "ddwrt-linksys-ea6400",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_EA6400",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "ea6500",
+        display_name: "Linksys EA6500",
+        profile_id: "ddwrt-linksys-ea6500",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_EA6500_v2",
+        revision_warning: Some("Check bottom sticker for EA6500 v1 vs v2 before downloading."),
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "ea6700",
+        display_name: "Linksys EA6700",
+        profile_id: "ddwrt-linksys-ea6700",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_EA6700",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "ea6900",
+        display_name: "Linksys EA6900",
+        profile_id: "ddwrt-linksys-ea6900",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Linksys_EA6900",
+        revision_warning: Some("Check bottom sticker for EA6900 v1.0 vs v1.1 before downloading."),
+    },
+    // D-Link & TP-Link Broadcom models
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "dir-880l",
+        display_name: "D-Link DIR-880L",
+        profile_id: "ddwrt-dlink-dir-880l",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/D-Link_DIR-880L",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: None,
+        model_token: "dir-890l",
+        display_name: "D-Link DIR-890L",
+        profile_id: "ddwrt-dlink-dir-890l",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#D-Link",
+        revision_warning: None,
+    },
+    DdWrtEntry {
+        vendor_hint: Some("tp-link"),
+        model_token: "archer c9",
+        display_name: "TP-Link Archer C9",
+        profile_id: "ddwrt-tplink-archer-c9",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/TP_Link_Archer_C9",
+        revision_warning: Some("Check the bottom sticker for v1 vs v2/v3 before downloading."),
+    },
+    DdWrtEntry {
+        vendor_hint: Some("tp-link"),
+        model_token: "archer c8",
+        display_name: "TP-Link Archer C8",
+        profile_id: "ddwrt-tplink-archer-c8",
+        wiki_url: "https://wiki.dd-wrt.com/wiki/index.php/Supported_Devices#TP-Link",
+        revision_warning: Some("Check the bottom sticker for exact hardware version before downloading."),
+    },
+];
+
+/// Look up whether a discovered router has a verified official OpenWrt (preferred) or DD-WRT
+/// (fallback for Broadcom/legacy hardware) firmware image and installation guide.
+/// Returns `None` if the device is already running OpenWrt or DD-WRT, or has no match.
 pub fn lookup_openwrt_upgrade(dev: &DeviceFingerprint) -> Option<OpenWrtUpgradeGuide> {
-    if dev
-        .os_family
-        .as_deref()
-        .is_some_and(|os| os.eq_ignore_ascii_case("openwrt"))
-    {
+    if dev.os_family.as_deref().is_some_and(|os| {
+        os.eq_ignore_ascii_case("openwrt") || os.eq_ignore_ascii_case("ddwrt")
+    }) {
         return None;
     }
 
@@ -668,6 +932,7 @@ pub fn lookup_openwrt_upgrade(dev: &DeviceFingerprint) -> Option<OpenWrtUpgradeG
         return None;
     }
 
+    // 1. Prefer official OpenWrt whenever supported
     for entry in OPENWRT_CATALOG {
         if let Some(vh) = entry.vendor_hint {
             if !vendor_hay.contains(vh) {
@@ -675,11 +940,28 @@ pub fn lookup_openwrt_upgrade(dev: &DeviceFingerprint) -> Option<OpenWrtUpgradeG
             }
         }
         if contains_model_token(&model_hay, entry.model_token) {
-            return Some(build_guide(entry));
+            return Some(build_openwrt_guide(entry));
+        }
+    }
+
+    // 2. Fall back to DD-WRT for routers unsupported by OpenWrt (such as Broadcom Nighthawk/ASUS/WRT54G)
+    for entry in DDWRT_CATALOG {
+        if let Some(vh) = entry.vendor_hint {
+            if !vendor_hay.contains(vh) {
+                continue;
+            }
+        }
+        if contains_model_token(&model_hay, entry.model_token) {
+            return Some(build_ddwrt_guide(entry));
         }
     }
 
     None
+}
+
+/// Alias for [`lookup_openwrt_upgrade`] (checks OpenWrt first, then DD-WRT fallback).
+pub fn lookup_firmware_upgrade(dev: &DeviceFingerprint) -> Option<FirmwareUpgradeGuide> {
+    lookup_openwrt_upgrade(dev)
 }
 
 fn contains_model_token(haystack: &str, token: &str) -> bool {
@@ -698,7 +980,7 @@ fn contains_model_token(haystack: &str, token: &str) -> bool {
     false
 }
 
-fn build_guide(entry: &OpenWrtEntry) -> OpenWrtUpgradeGuide {
+fn build_openwrt_guide(entry: &OpenWrtEntry) -> OpenWrtUpgradeGuide {
     let firmware_selector_url = format!(
         "https://firmware-selector.openwrt.org/?target={}&id={}",
         entry.target, entry.profile_id
@@ -727,12 +1009,46 @@ fn build_guide(entry: &OpenWrtEntry) -> OpenWrtUpgradeGuide {
     }
 
     OpenWrtUpgradeGuide {
+        firmware_project: "OpenWrt".to_string(),
         matched_device: entry.display_name.to_string(),
         profile_id: entry.profile_id.to_string(),
         target: entry.target.to_string(),
         firmware_selector_url,
         device_howto_url,
         quick_start_url: OPENWRT_QUICK_START_URL.to_string(),
+        revision_warning: entry.revision_warning.map(String::from),
+        flash_steps,
+    }
+}
+
+fn build_ddwrt_guide(entry: &DdWrtEntry) -> OpenWrtUpgradeGuide {
+    let mut flash_steps = vec![
+        format!(
+            "Read the model-specific DD-WRT wiki install page first: {}",
+            entry.wiki_url
+        ),
+        format!(
+            "Search for \"{}\" in the official DD-WRT Router Database ({DDWRT_DATABASE_URL}) and check the newest official builds folder ({DDWRT_LATEST_BUILDS_URL}) for your exact model.",
+            entry.display_name
+        ),
+        "Connect your computer to the router with an Ethernet cable (never flash over Wi-Fi) and back up your current router settings.".to_string(),
+        "Upload the initial factory-to-ddwrt image through your router's Firmware Upgrade page and wait 5 minutes without unplugging power.".to_string(),
+        format!(
+            "After reboot, open http://192.168.1.1, set a strong admin password and WPA2/WPA3 Wi-Fi password, then upgrade to the latest DD-WRT build (general guide: {DDWRT_INSTALL_GUIDE_URL})."
+        ),
+    ];
+    if let Some(warn) = entry.revision_warning {
+        flash_steps.insert(0, format!("Check hardware revision first: {warn}"));
+    }
+
+    OpenWrtUpgradeGuide {
+        firmware_project: "DD-WRT".to_string(),
+        matched_device: entry.display_name.to_string(),
+        profile_id: entry.profile_id.to_string(),
+        target: "dd-wrt".to_string(),
+        firmware_selector_url: DDWRT_DATABASE_URL.to_string(),
+        device_howto_url: entry.wiki_url.to_string(),
+        quick_start_url: DDWRT_INSTALL_GUIDE_URL.to_string(),
         revision_warning: entry.revision_warning.map(String::from),
         flash_steps,
     }
@@ -781,5 +1097,44 @@ mod tests {
             ..Default::default()
         };
         assert!(lookup_openwrt_upgrade(&already_owrt).is_none());
+
+        // Broadcom router unsupported by OpenWrt -> falls back cleanly to DD-WRT!
+        let r7000 = DeviceFingerprint {
+            id: "gw-4".into(),
+            label: "Your Netgear router (R7000)".into(),
+            mac_vendor: Some("Netgear".into()),
+            model: Some("R7000".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        let ddwrt = lookup_firmware_upgrade(&r7000).expect("R7000 must match DD-WRT fallback");
+        assert_eq!(ddwrt.firmware_project, "DD-WRT");
+        assert_eq!(ddwrt.firmware_selector_url, DDWRT_DATABASE_URL);
+        assert!(ddwrt.device_howto_url.contains("wiki.dd-wrt.com"));
+
+        // Classic 2008 Linksys WRT54G -> DD-WRT fallback with revision warning
+        let wrt54g = DeviceFingerprint {
+            id: "gw-5".into(),
+            label: "Your Linksys router (WRT54G)".into(),
+            mac_vendor: Some("Linksys".into()),
+            model: Some("WRT54G".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        let ddwrt_54g = lookup_firmware_upgrade(&wrt54g).expect("WRT54G must match DD-WRT");
+        assert_eq!(ddwrt_54g.firmware_project, "DD-WRT");
+        assert!(ddwrt_54g.revision_warning.is_some());
+
+        // Already running DD-WRT -> stays quiet
+        let already_ddwrt = DeviceFingerprint {
+            id: "gw-6".into(),
+            label: "Your ASUS router (RT-AC68U)".into(),
+            mac_vendor: Some("ASUSTeK".into()),
+            model: Some("RT-AC68U".into()),
+            os_family: Some("ddwrt".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        assert!(lookup_firmware_upgrade(&already_ddwrt).is_none());
     }
 }

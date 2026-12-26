@@ -187,8 +187,8 @@ fn print_plain_report(report: &hearth_radar::RadarReport, verbose: bool) {
             }
             if let Some(owrt) = &f.openwrt_upgrade {
                 println!(
-                    "  OpenWrt Upgrade Available ({}):",
-                    owrt.matched_device
+                    "  {} Upgrade Available ({}):",
+                    owrt.firmware_project, owrt.matched_device
                 );
                 println!("    Firmware download: {}", owrt.firmware_selector_url);
                 println!("    Model how-to guide: {}", owrt.device_howto_url);
