@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   publish-advisories:
@@ -66,3 +67,12 @@ jobs:
               --notes "Automated 6-hourly Ed25519-signed static consumer advisory feed for \`hearth-radar\`. Zero telemetry; all matching runs locally." \
               --prerelease
           fi
+
+      - name: Open deduplicated CISA KEV consumer triage issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/open_kev_issues.py \
+            --triage dist/kev-triage.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --label advisory-triage

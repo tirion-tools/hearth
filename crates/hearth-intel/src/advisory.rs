@@ -298,7 +298,7 @@ fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>)
         .find(|s| s.product.eq_ignore_ascii_case("telnet") || s.port == 23)
     {
         out.push(RadarFinding {
-            advisory_id: "MNK-POSTURE-TELNET".to_string(),
+            advisory_id: "HRT-POSTURE-TELNET".to_string(),
             cve: None,
             urgency: AdvisoryUrgency::Urgent,
             actively_exploited: true,
@@ -331,7 +331,7 @@ fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>)
             .find(|s| s.port == 22 || s.product == "dropbear" || s.product == "openssh")
         {
             out.push(RadarFinding {
-                advisory_id: "MNK-POSTURE-ROUTER-SSH".to_string(),
+                advisory_id: "HRT-POSTURE-ROUTER-SSH".to_string(),
                 cve: None,
                 urgency: AdvisoryUrgency::Recommended,
                 actively_exploited: false,
@@ -365,7 +365,7 @@ fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>)
     for pf in &dev.upnp_forwarded_ports {
         if RISKY_PORTS.contains(&pf.external_port) || RISKY_PORTS.contains(&pf.internal_port) {
             out.push(RadarFinding {
-                advisory_id: format!("MNK-POSTURE-UPNP-{}", pf.external_port),
+                advisory_id: format!("HRT-POSTURE-UPNP-{}", pf.external_port),
                 cve: None,
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: false,
@@ -408,7 +408,7 @@ fn evaluate_device_posture(dev: &DeviceFingerprint, out: &mut Vec<RadarFinding>)
         .find(|s| s.product.eq_ignore_ascii_case("rtsp") && s.unauthenticated)
     {
         out.push(RadarFinding {
-            advisory_id: "MNK-POSTURE-RTSP-UNAUTH".to_string(),
+            advisory_id: "HRT-POSTURE-RTSP-UNAUTH".to_string(),
             cve: None,
             urgency: AdvisoryUrgency::Urgent,
             actively_exploited: false,
@@ -563,7 +563,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
         created_unix: 1_798_156_800,
         advisories: vec![
             AdvisoryEntry {
-                id: "MNK-ADV-DROPBEAR-001".to_string(),
+                id: "HRT-ADV-DROPBEAR-001".to_string(),
                 cve: Some("CVE-2025-14282".to_string()),
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: true,
@@ -584,7 +584,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 source_url: Some("https://matt.ucc.asn.au/dropbear/CHANGES".to_string()),
             },
             AdvisoryEntry {
-                id: "MNK-ADV-OPENSSH-001".to_string(),
+                id: "HRT-ADV-OPENSSH-001".to_string(),
                 cve: Some("CVE-2024-6387".to_string()),
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: true,
@@ -602,7 +602,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 source_url: Some("https://www.openssh.com/security.html".to_string()),
             },
             AdvisoryEntry {
-                id: "MNK-ADV-DNSMASQ-001".to_string(),
+                id: "HRT-ADV-DNSMASQ-001".to_string(),
                 cve: Some("CVE-2020-25681".to_string()),
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: true,
@@ -622,7 +622,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 source_url: Some("https://thekelleys.org.uk/dnsmasq/CHANGELOG".to_string()),
             },
             AdvisoryEntry {
-                id: "MNK-ADV-BOA-001".to_string(),
+                id: "HRT-ADV-BOA-001".to_string(),
                 cve: Some("CISA-BOA-EOL".to_string()),
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: true,
@@ -642,7 +642,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 source_url: Some("https://www.cisa.gov/news-events/alerts".to_string()),
             },
             AdvisoryEntry {
-                id: "MNK-ADV-GOAHEAD-001".to_string(),
+                id: "HRT-ADV-GOAHEAD-001".to_string(),
                 cve: Some("CVE-2021-42342".to_string()),
                 urgency: AdvisoryUrgency::Urgent,
                 actively_exploited: true,
@@ -662,7 +662,7 @@ pub fn builtin_baseline_feed() -> AdvisoryFeed {
                 source_url: None,
             },
             AdvisoryEntry {
-                id: "MNK-ADV-MINIUPNPD-001".to_string(),
+                id: "HRT-ADV-MINIUPNPD-001".to_string(),
                 cve: Some("CVE-2020-12695".to_string()),
                 urgency: AdvisoryUrgency::Recommended,
                 actively_exploited: false,
@@ -790,11 +790,11 @@ mod tests {
 
         let findings = evaluate_devices(&[router, baby_cam], &builtin_baseline_feed());
         let ids: Vec<&str> = findings.iter().map(|f| f.advisory_id.as_str()).collect();
-        assert!(ids.contains(&"MNK-ADV-DROPBEAR-001"), "missing dropbear: {ids:?}");
-        assert!(ids.contains(&"MNK-POSTURE-ROUTER-SSH"), "missing router ssh posture: {ids:?}");
-        assert!(ids.contains(&"MNK-POSTURE-UPNP-22"), "missing upnp 22: {ids:?}");
-        assert!(ids.contains(&"MNK-ADV-BOA-001"), "missing boa: {ids:?}");
-        assert!(ids.contains(&"MNK-POSTURE-RTSP-UNAUTH"), "missing rtsp unauth: {ids:?}");
+        assert!(ids.contains(&"HRT-ADV-DROPBEAR-001"), "missing dropbear: {ids:?}");
+        assert!(ids.contains(&"HRT-POSTURE-ROUTER-SSH"), "missing router ssh posture: {ids:?}");
+        assert!(ids.contains(&"HRT-POSTURE-UPNP-22"), "missing upnp 22: {ids:?}");
+        assert!(ids.contains(&"HRT-ADV-BOA-001"), "missing boa: {ids:?}");
+        assert!(ids.contains(&"HRT-POSTURE-RTSP-UNAUTH"), "missing rtsp unauth: {ids:?}");
     }
 
     #[test]
@@ -816,7 +816,7 @@ mod tests {
         };
         let findings = evaluate_devices(&[patched_router], &builtin_baseline_feed());
         assert!(
-            !findings.iter().any(|f| f.advisory_id == "MNK-ADV-DROPBEAR-001"),
+            !findings.iter().any(|f| f.advisory_id == "HRT-ADV-DROPBEAR-001"),
             "patched dropbear must not trigger CVE"
         );
     }

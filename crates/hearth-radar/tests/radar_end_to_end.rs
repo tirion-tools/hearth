@@ -77,7 +77,7 @@ fn dns_version_bind_packet_and_synthetic_answer_roundtrip() {
 fn full_household_pipeline_flags_router_dropbear_dnsmasq_upnp_iphone_chrome_and_baby_monitor() {
     let mut feed = builtin_baseline_feed();
     feed.advisories.push(AdvisoryEntry {
-        id: "MNK-FAST-APPLE-IOS".into(),
+        id: "HRT-FAST-APPLE-IOS".into(),
         cve: Some("CVE-2026-00001".into()),
         urgency: AdvisoryUrgency::Urgent,
         actively_exploited: true,
@@ -92,7 +92,7 @@ fn full_household_pipeline_flags_router_dropbear_dnsmasq_upnp_iphone_chrome_and_
         source_url: None,
     });
     feed.advisories.push(AdvisoryEntry {
-        id: "MNK-FAST-CHROME".into(),
+        id: "HRT-FAST-CHROME".into(),
         cve: None,
         urgency: AdvisoryUrgency::Recommended,
         actively_exploited: false,
@@ -176,15 +176,15 @@ fn full_household_pipeline_flags_router_dropbear_dnsmasq_upnp_iphone_chrome_and_
     let findings = evaluate_devices(&[pc, router, iphone, baby_monitor], &feed);
     let ids: Vec<&str> = findings.iter().map(|f| f.advisory_id.as_str()).collect();
     for expected in [
-        "MNK-ADV-DROPBEAR-001",
-        "MNK-ADV-DNSMASQ-001",
-        "MNK-ADV-MINIUPNPD-001",
-        "MNK-POSTURE-ROUTER-SSH",
-        "MNK-POSTURE-UPNP-22",
-        "MNK-FAST-APPLE-IOS",
-        "MNK-FAST-CHROME",
-        "MNK-ADV-BOA-001",
-        "MNK-POSTURE-RTSP-UNAUTH",
+        "HRT-ADV-DROPBEAR-001",
+        "HRT-ADV-DNSMASQ-001",
+        "HRT-ADV-MINIUPNPD-001",
+        "HRT-POSTURE-ROUTER-SSH",
+        "HRT-POSTURE-UPNP-22",
+        "HRT-FAST-APPLE-IOS",
+        "HRT-FAST-CHROME",
+        "HRT-ADV-BOA-001",
+        "HRT-POSTURE-RTSP-UNAUTH",
     ] {
         assert!(ids.contains(&expected), "missing {expected}; got {ids:?}");
     }

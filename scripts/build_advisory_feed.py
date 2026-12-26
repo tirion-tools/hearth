@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -23,7 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "hearth-advisory-builder/0.1 (+https://github.com/tirion-tools/hearth)"
+USER_AGENT = "hearth-advisory-builder/0.2 (+https://github.com/tirion-tools/hearth)"
 HTTP_TIMEOUT_SECS = 20
 
 # Consumer-only vendor/product watchlist for CISA KEV triage (no enterprise SAP/Oracle noise).
@@ -118,7 +119,7 @@ def collect_apple_advisories() -> list[dict[str, Any]]:
         # Keep the major.minor floor cleanly (e.g., if latest is 18.4.1, nudge devices < 18.4.1)
         out.append(
             {
-                "id": f"MNK-FAST-APPLE-{os_family.upper()}",
+                "id": f"HRT-FAST-APPLE-{os_family.upper()}",
                 "cve": None,
                 "urgency": "recommended",
                 "actively_exploited": False,
@@ -151,7 +152,7 @@ def collect_chrome_advisory() -> list[dict[str, Any]]:
         return []
     return [
         {
-            "id": "MNK-FAST-CHROME",
+            "id": "HRT-FAST-CHROME",
             "cve": None,
             "urgency": "recommended",
             "actively_exploited": False,
@@ -181,7 +182,7 @@ def collect_firefox_advisory() -> list[dict[str, Any]]:
         return []
     return [
         {
-            "id": "MNK-FAST-FIREFOX",
+            "id": "HRT-FAST-FIREFOX",
             "cve": None,
             "urgency": "recommended",
             "actively_exploited": False,
@@ -198,6 +199,89 @@ def collect_firefox_advisory() -> list[dict[str, Any]]:
             ],
             "unpatchable_workaround": None,
             "source_url": "https://www.mozilla.org/en-US/security/advisories/",
+        }
+    ]
+
+
+def parse_version_tuple(raw: str) -> tuple[int, ...]:
+    nums = [int(p) for p in re.findall(r"\d+", raw)]
+    return tuple(nums)
+
+
+def collect_edge_advisory() -> list[dict[str, Any]]:
+    """Fetch Microsoft Edge Stable shipping floor across desktop platforms."""
+    data = fetch_json("https://edgeupdates.microsoft.com/api/products?view=enterprise")
+    if not isinstance(data, list):
+        return []
+    desktop_versions: list[str] = []
+    for product in data:
+        if not isinstance(product, dict) or product.get("Product") != "Stable":
+            continue
+        for rel in product.get("Releases", []):
+            if not isinstance(rel, dict):
+                continue
+            plat = str(rel.get("Platform", "")).lower()
+            ver = str(rel.get("ProductVersion", "")).strip()
+            if plat in {"windows", "linux", "macos"} and ver:
+                desktop_versions.append(ver)
+    if not desktop_versions:
+        return []
+    # Use minimum across desktop platforms so Linux/macOS lag never causes false positives.
+    floor_ver = min(desktop_versions, key=parse_version_tuple)
+    return [
+        {
+            "id": "HRT-FAST-EDGE",
+            "cve": None,
+            "urgency": "recommended",
+            "actively_exploited": False,
+            "matcher": {
+                "kind": "app_version",
+                "app": "edge",
+                "affected_below": floor_ver,
+            },
+            "title": f"Update Microsoft Edge to version {floor_ver}",
+            "plain_summary": "A newer Microsoft Edge security release is available.",
+            "steps": [
+                "Open Microsoft Edge -> Menu (...) -> Help and feedback -> About Microsoft Edge.",
+                "Let it download the update and click Restart.",
+            ],
+            "unpatchable_workaround": None,
+            "source_url": "https://learn.microsoft.com/en-us/deployedge/microsoft-edge-relnote-security",
+        }
+    ]
+
+
+def collect_brave_advisory() -> list[dict[str, Any]]:
+    """Fetch Brave Browser Stable release version formatted to match `brave-browser --version`."""
+    data = fetch_json("https://api.github.com/repos/brave/brave-browser/releases/latest")
+    if not isinstance(data, dict):
+        return []
+    tag = str(data.get("tag_name", "")).strip().lstrip("v")
+    name = str(data.get("name", ""))
+    # `brave-browser --version` reports `<chromium_major>.<brave_semver>` (e.g. `159.1.101.68`).
+    m = re.search(r"Chromium\s+(\d+)\.", name, re.IGNORECASE)
+    if not tag or not m:
+        return []
+    full_ver = f"{m.group(1)}.{tag}"
+    return [
+        {
+            "id": "HRT-FAST-BRAVE",
+            "cve": None,
+            "urgency": "recommended",
+            "actively_exploited": False,
+            "matcher": {
+                "kind": "app_version",
+                "app": "brave",
+                "affected_below": full_ver,
+            },
+            "title": f"Update Brave Browser to version {tag}",
+            "plain_summary": "A newer Brave Browser security release is available.",
+            "steps": [
+                "Open Brave -> Menu -> Help -> About Brave (or update via your system package manager).",
+                "Restart Brave to finish installing security fixes.",
+            ],
+            "unpatchable_workaround": None,
+            "source_url": "https://brave.com/latest/",
         }
     ]
 
@@ -274,6 +358,8 @@ def main() -> int:
         advisories.extend(collect_apple_advisories())
         advisories.extend(collect_chrome_advisory())
         advisories.extend(collect_firefox_advisory())
+        advisories.extend(collect_edge_advisory())
+        advisories.extend(collect_brave_advisory())
         triage_items = collect_cisa_kev_consumer_triage(existing_cves)
 
     feed = {

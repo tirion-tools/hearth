@@ -1,7 +1,7 @@
 {
   "curated_advisories": [
     {
-      "id": "MNK-ADV-DROPBEAR-001",
+      "id": "HRT-ADV-DROPBEAR-001",
       "cve": "CVE-2025-14282",
       "urgency": "urgent",
       "actively_exploited": true,
@@ -21,7 +21,7 @@
       "source_url": "https://matt.ucc.asn.au/dropbear/CHANGES"
     },
     {
-      "id": "MNK-ADV-OPENSSH-001",
+      "id": "HRT-ADV-OPENSSH-001",
       "cve": "CVE-2024-6387",
       "urgency": "urgent",
       "actively_exploited": true,
@@ -40,7 +40,7 @@
       "source_url": "https://www.openssh.com/security.html"
     },
     {
-      "id": "MNK-ADV-DNSMASQ-001",
+      "id": "HRT-ADV-DNSMASQ-001",
       "cve": "CVE-2020-25681",
       "urgency": "urgent",
       "actively_exploited": true,
@@ -59,7 +59,7 @@
       "source_url": "https://thekelleys.org.uk/dnsmasq/CHANGELOG"
     },
     {
-      "id": "MNK-ADV-BOA-001",
+      "id": "HRT-ADV-BOA-001",
       "cve": "CISA-BOA-EOL",
       "urgency": "urgent",
       "actively_exploited": true,
@@ -78,7 +78,7 @@
       "source_url": "https://www.cisa.gov/news-events/alerts"
     },
     {
-      "id": "MNK-ADV-GOAHEAD-001",
+      "id": "HRT-ADV-GOAHEAD-001",
       "cve": "CVE-2021-42342",
       "urgency": "urgent",
       "actively_exploited": true,
@@ -97,7 +97,7 @@
       "source_url": null
     },
     {
-      "id": "MNK-ADV-MINIUPNPD-001",
+      "id": "HRT-ADV-MINIUPNPD-001",
       "cve": "CVE-2020-12695",
       "urgency": "recommended",
       "actively_exploited": false,
