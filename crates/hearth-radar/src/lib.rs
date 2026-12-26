@@ -21,10 +21,12 @@ use serde::{Deserialize, Serialize};
 /// Configuration for a local home-network radar scan.
 #[derive(Debug, Clone)]
 pub struct RadarScanOptions {
-    /// Only fingerprint the local computer and default gateway router (skip other LAN devices).
+    /// Only fingerprint the local computer and routers (skip other LAN devices).
     pub gateway_only: bool,
     /// Skip mDNS listening (faster in tests or headless environments).
     pub skip_mdns: bool,
+    /// Skip upstream ISP router / double-NAT & bridge-mode modem discovery.
+    pub skip_upstream: bool,
     /// Socket connect/read timeout for gentle local fingerprinting.
     pub probe_timeout: Duration,
     /// Maximum ARP neighbors before assuming a public/office/hotel network and pausing LAN probes.
@@ -36,6 +38,7 @@ impl Default for RadarScanOptions {
         Self {
             gateway_only: false,
             skip_mdns: false,
+            skip_upstream: false,
             probe_timeout: Duration::from_millis(900),
             max_home_neighbors: 64,
         }
@@ -48,6 +51,10 @@ pub struct RadarReport {
     pub home_network_eligible: bool,
     pub home_network_note: String,
     pub gateway_ip: Option<String>,
+    #[serde(default)]
+    pub upstream_gateways: Vec<lan::UpstreamGateway>,
+    #[serde(default)]
+    pub double_nat_detected: bool,
     pub devices: Vec<DeviceFingerprint>,
     pub findings: Vec<RadarFinding>,
 }
@@ -69,6 +76,8 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
             home_network_eligible: false,
             home_network_note: net_ctx.note,
             gateway_ip: gateway_ip_str,
+            upstream_gateways: Vec::new(),
+            double_nat_detected: false,
             devices,
             findings,
         };
@@ -81,7 +90,8 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
         lan::discover_mdns_devices(Duration::from_millis(1600))
     };
 
-    // 4. Default gateway router (UPnP IGD + Dropbear/OpenSSH + Telnet + HTTP + dnsmasq)
+    // 4. Default gateway router (hop 1: home Wi-Fi router)
+    let mut upstream_gateways = Vec::new();
     if let Some(gw_ip) = net_ctx.gateway_ip {
         let gw_dev = build_device_fingerprint(
             gw_ip,
@@ -91,13 +101,35 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
             opts.probe_timeout,
         );
         devices.push(gw_dev);
+
+        // 4b. Upstream ISP router / bridge-mode modem discovery (computer -> Wi-Fi router -> ISP router)
+        if !opts.skip_upstream {
+            upstream_gateways = lan::discover_upstream_gateways(gw_ip, opts.probe_timeout);
+            for up in &upstream_gateways {
+                let mut up_dev = fingerprint::fingerprint_lan_device(up.ip, true, opts.probe_timeout);
+                up_dev.id = format!("upstream-gateway-{}", up.ip);
+                up_dev.label = friendly_upstream_label(
+                    up,
+                    up_dev.mac_vendor.as_deref(),
+                    up_dev.model.as_deref(),
+                );
+                devices.push(up_dev);
+            }
+        }
     }
+
+    let double_nat_detected = upstream_gateways
+        .iter()
+        .any(|g| g.kind == lan::UpstreamGatewayKind::CascadedIspRouter);
 
     // 5. Other household LAN devices (from OS ARP cache + passive mDNS, capped at max_home_neighbors)
     if !opts.gateway_only {
         let mut seen: std::collections::HashSet<Ipv4Addr> = std::collections::HashSet::new();
         if let Some(gw) = net_ctx.gateway_ip {
             seen.insert(gw);
+        }
+        for up in &upstream_gateways {
+            seen.insert(up.ip);
         }
         if let Some(local_ip) = net_ctx.local_ip {
             seen.insert(local_ip);
@@ -129,12 +161,56 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
     }
 
     let findings = evaluate_devices(&devices, feed);
+    let note = if double_nat_detected {
+        let hops: Vec<String> = upstream_gateways
+            .iter()
+            .map(|g| format!("{} (hop {})", g.ip, g.hop))
+            .collect();
+        format!(
+            "{} Cascaded ISP router detected upstream: {}.",
+            net_ctx.note,
+            hops.join(", ")
+        )
+    } else if !upstream_gateways.is_empty() {
+        let modems: Vec<String> = upstream_gateways.iter().map(|g| g.ip.to_string()).collect();
+        format!(
+            "{} Bridge-mode ISP modem detected at {}.",
+            net_ctx.note,
+            modems.join(", ")
+        )
+    } else {
+        net_ctx.note
+    };
+
     RadarReport {
         home_network_eligible: true,
-        home_network_note: net_ctx.note,
+        home_network_note: note,
         gateway_ip: gateway_ip_str,
+        upstream_gateways,
+        double_nat_detected,
         devices,
         findings,
+    }
+}
+
+fn friendly_upstream_label(
+    up: &lan::UpstreamGateway,
+    vendor: Option<&str>,
+    model: Option<&str>,
+) -> String {
+    match up.kind {
+        lan::UpstreamGatewayKind::CascadedIspRouter => match (vendor, model) {
+            (Some(v), Some(m)) => format!("Your {v} ISP router ({m}, upstream hop {}, {})", up.hop, up.ip),
+            (Some(v), None) => format!("Your {v} ISP router (upstream hop {}, {})", up.hop, up.ip),
+            (None, Some(m)) => format!("Your ISP router ({m}, upstream hop {}, {})", up.hop, up.ip),
+            (None, None) => format!("Your ISP router (upstream hop {}, {})", up.hop, up.ip),
+        },
+        lan::UpstreamGatewayKind::BridgeModeModem => match (vendor, model) {
+            (Some(v), Some(m)) => format!("Your {v} ISP modem ({m}, bridge mode, {})", up.ip),
+            (Some(v), None) => format!("Your {v} ISP modem (bridge mode, {})", up.ip),
+            (None, Some(m)) => format!("Your ISP modem ({m}, bridge mode, {})", up.ip),
+            (None, None) => format!("Your ISP modem (bridge mode, {})", up.ip),
+        },
     }
 }
 

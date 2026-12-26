@@ -5,12 +5,29 @@
 //!   HomeKit, printers, Sonos, Chromecasts, advertised `_ssh._tcp` & `_http._tcp`)
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::is_private_home_ipv4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamGatewayKind {
+    /// Cascaded ISP router/gateway behind a personal Wi-Fi router (double-NAT, hop 2+).
+    CascadedIspRouter,
+    /// Bridge-mode DOCSIS/fiber ISP modem reachable on its standard management IP (`192.168.100.1`).
+    BridgeModeModem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamGateway {
+    pub ip: Ipv4Addr,
+    pub hop: u8,
+    pub kind: UpstreamGatewayKind,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanNeighbor {
@@ -297,6 +314,178 @@ fn infer_mdns_os_family(model: Option<&str>, service_type: &str) -> Option<Strin
         return Some("apple".to_string());
     }
     None
+}
+
+/// Discover upstream private home routers / ISP gateways in cascaded ("double-NAT") setups:
+/// `Computer -> Home Wi-Fi Router (hop 1) -> ISP Router / Modem (hop 2) -> Internet`.
+///
+/// Safety invariants:
+/// - 100% unprivileged (`tracepath`/`traceroute` on Unix, `tracert` on Windows; max 4 hops).
+/// - Stops IMMEDIATELY at the first non-RFC-1918 hop (CGNAT `100.64.0.0/10` or public IP).
+/// - Discards upstream hops if hop 4 is still RFC 1918 (looks like a corporate/ISP internal WAN).
+/// - Also gently checks the standard DOCSIS/fiber bridge-mode modem IP (`192.168.100.1`) if
+///   the local subnet is different and it responds within `<= 400 ms`.
+pub fn discover_upstream_gateways(
+    local_gateway: Ipv4Addr,
+    probe_timeout: Duration,
+) -> Vec<UpstreamGateway> {
+    if !is_private_home_ipv4(local_gateway) {
+        return Vec::new();
+    }
+
+    let mut out = run_short_ttl_trace(local_gateway);
+
+    // Bridge-mode cable/fiber modem fallback (`192.168.100.1` is standard DOCSIS management IP)
+    let modem_ip = Ipv4Addr::new(192, 168, 100, 1);
+    let local_is_100_subnet = local_gateway.octets()[0] == 192
+        && local_gateway.octets()[1] == 168
+        && local_gateway.octets()[2] == 100;
+    let already_found = out.iter().any(|g| g.ip == modem_ip) || local_gateway == modem_ip;
+    if !local_is_100_subnet && !already_found {
+        let quick = probe_timeout.min(Duration::from_millis(400));
+        let reachable = TcpStream::connect_timeout(&SocketAddr::from((modem_ip, 80)), quick).is_ok()
+            || TcpStream::connect_timeout(&SocketAddr::from((modem_ip, 443)), quick).is_ok();
+        if reachable {
+            out.push(UpstreamGateway {
+                ip: modem_ip,
+                hop: 2,
+                kind: UpstreamGatewayKind::BridgeModeModem,
+            });
+        }
+    }
+
+    out
+}
+
+fn run_short_ttl_trace(local_gateway: Ipv4Addr) -> Vec<UpstreamGateway> {
+    #[cfg(target_os = "linux")]
+    {
+        // `tracepath` ships by default on Ubuntu/Debian and uses unprivileged UDP sockets.
+        if let Ok(out) = std::process::Command::new("tracepath")
+            .args(["-n", "-m", "4", "1.1.1.1"])
+            .output()
+        {
+            if out.status.success() || !out.stdout.is_empty() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_private_upstream_hops(&text, local_gateway);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("traceroute")
+            .args(["-n", "-m", "4", "-w", "1", "-q", "1", "1.1.1.1"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_private_upstream_hops(&text, local_gateway);
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("tracert")
+            .args(["-d", "-h", "4", "-w", "600", "1.1.1.1"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_private_upstream_hops(&text, local_gateway);
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("traceroute")
+            .args(["-n", "-m", "4", "-w", "1", "-q", "1", "1.1.1.1"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_private_upstream_hops(&text, local_gateway);
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = local_gateway;
+        Vec::new()
+    }
+}
+
+/// Parse Linux `tracepath`, Unix `traceroute`, or Windows `tracert` output and return ONLY
+/// private RFC 1918 upstream household routers (`hop >= 2`) before the first ISP/public hop.
+///
+/// Hard safety rails:
+/// - Stops immediately upon encountering ANY non-RFC-1918 IP (including CGNAT `100.64.0.0/10`
+///   and public IPs) so nothing beyond the home boundary is ever returned.
+/// - If hop 4 is still an RFC 1918 IP (4+ consecutive private hops), returns empty because
+///   the machine appears to be on a corporate or ISP-private multi-hop WAN rather than a home
+///   double-NAT setup.
+pub fn parse_private_upstream_hops(output: &str, local_gateway: Ipv4Addr) -> Vec<UpstreamGateway> {
+    let mut hops: Vec<(u8, Ipv4Addr)> = Vec::new();
+    let mut seen_hop_nums = std::collections::HashSet::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Hop lines start with a hop index: `1:`, `2`, `1?:`, etc.
+        let mut tokens = trimmed.split_whitespace();
+        let Some(first_tok) = tokens.next() else {
+            continue;
+        };
+        let hop_digits = first_tok.trim_end_matches([':', '?']);
+        let Ok(hop_num) = hop_digits.parse::<u8>() else {
+            continue;
+        };
+        if hop_num == 0 || hop_num > 4 {
+            continue;
+        }
+        // Skip duplicate `1:` summary lines emitted by `tracepath`
+        let rest_tokens: Vec<&str> = tokens.collect();
+        let mut found_ip: Option<Ipv4Addr> = None;
+        for tok in rest_tokens {
+            let cleaned = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if let Ok(ip) = cleaned.parse::<Ipv4Addr>() {
+                found_ip = Some(ip);
+                break;
+            }
+        }
+        if let Some(ip) = found_ip {
+            if seen_hop_nums.insert(hop_num) {
+                hops.push((hop_num, ip));
+            }
+        }
+    }
+
+    hops.sort_by_key(|(h, _)| *h);
+
+    let mut upstream = Vec::new();
+    let mut seen_ips = std::collections::HashSet::new();
+    seen_ips.insert(local_gateway);
+
+    for (hop_num, ip) in hops {
+        // Hard boundary stop: the first CGNAT (100.64.0.0/10) or public IP marks the ISP edge.
+        if !is_private_home_ipv4(ip) {
+            break;
+        }
+        if hop_num >= 4 {
+            // 4+ consecutive private hops looks like a corporate or ISP-internal RFC1918 WAN.
+            return Vec::new();
+        }
+        if hop_num >= 2 && seen_ips.insert(ip) {
+            upstream.push(UpstreamGateway {
+                ip,
+                hop: hop_num,
+                kind: UpstreamGatewayKind::CascadedIspRouter,
+            });
+        }
+    }
+
+    upstream
 }
 
 #[cfg(test)]

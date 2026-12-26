@@ -29,6 +29,9 @@ enum Commands {
         /// Skip mDNS discovery (faster in headless/CI environments).
         #[arg(long)]
         skip_mdns: bool,
+        /// Skip upstream ISP router / double-NAT & bridge-mode modem discovery.
+        #[arg(long)]
+        skip_upstream: bool,
         /// Emit machine-readable JSON instead of plain-English output.
         #[arg(long)]
         json: bool,
@@ -59,6 +62,7 @@ fn main() -> ExitCode {
         Commands::Scan {
             gateway_only,
             skip_mdns,
+            skip_upstream,
             json,
             verbose,
             feed: feed_path,
@@ -74,6 +78,7 @@ fn main() -> ExitCode {
             let opts = RadarScanOptions {
                 gateway_only,
                 skip_mdns,
+                skip_upstream,
                 probe_timeout: Duration::from_millis(timeout_ms.clamp(100, 5000)),
                 ..Default::default()
             };
@@ -127,6 +132,25 @@ fn print_plain_report(report: &hearth_radar::RadarReport, verbose: bool) {
     println!("Hearth Home Device & Patch Radar");
     println!("================================");
     println!("Network: {}", report.home_network_note);
+    if !report.upstream_gateways.is_empty() {
+        let gw = report.gateway_ip.as_deref().unwrap_or("unknown");
+        let chain: Vec<String> = report
+            .upstream_gateways
+            .iter()
+            .map(|u| match u.kind {
+                hearth_radar::lan::UpstreamGatewayKind::CascadedIspRouter => {
+                    format!("ISP router ({})", u.ip)
+                }
+                hearth_radar::lan::UpstreamGatewayKind::BridgeModeModem => {
+                    format!("ISP modem ({})", u.ip)
+                }
+            })
+            .collect();
+        println!(
+            "Topology: This PC -> Wi-Fi router ({gw}) -> {} -> Internet",
+            chain.join(" -> ")
+        );
+    }
     println!("Devices checked: {}", report.devices.len());
     println!();
 

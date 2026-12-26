@@ -147,6 +147,7 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
         let opts = RadarScanOptions {
             gateway_only: false,
             skip_mdns: false,
+            skip_upstream: false,
             probe_timeout: Duration::from_millis(800),
             max_home_neighbors: 64,
         };
