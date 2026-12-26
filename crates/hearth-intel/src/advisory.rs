@@ -68,6 +68,8 @@ pub struct DeviceFingerprint {
     pub os_version: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
+    pub firmware_version: Option<String>,
+    #[serde(default)]
     pub installed_apps: Vec<InstalledSoftware>,
     #[serde(default)]
     pub services: Vec<ObservedService>,
@@ -508,8 +510,9 @@ fn matches_advisory(dev: &DeviceFingerprint, matcher: &AdvisoryMatch) -> Option<
             affected_firmware_below,
         } => {
             let vendor_hay = format!(
-                "{} {}",
+                "{} {} {}",
                 dev.mac_vendor.as_deref().unwrap_or(""),
+                dev.model.as_deref().unwrap_or(""),
                 dev.label
             )
             .to_ascii_lowercase();
@@ -528,7 +531,10 @@ fn matches_advisory(dev: &DeviceFingerprint, matcher: &AdvisoryMatch) -> Option<
                 }
             }
             if let Some(fixed) = affected_firmware_below {
-                let obs = dev.os_version.as_deref()?;
+                let obs = dev
+                    .firmware_version
+                    .as_deref()
+                    .or(dev.os_version.as_deref())?;
                 if !version_is_below(obs, fixed) {
                     return None;
                 }
@@ -819,5 +825,99 @@ mod tests {
             !findings.iter().any(|f| f.advisory_id == "HRT-ADV-DROPBEAR-001"),
             "patched dropbear must not trigger CVE"
         );
+    }
+
+    #[test]
+    fn device_model_alerts_only_households_that_own_the_affected_appliance() {
+        let feed = AdvisoryFeed {
+            schema_version: 1,
+            created_unix: 1_798_156_800,
+            advisories: vec![
+                AdvisoryEntry {
+                    id: "HRT-IOT-BABYMON-001".into(),
+                    cve: Some("CVE-2026-0001".into()),
+                    urgency: AdvisoryUrgency::Urgent,
+                    actively_exploited: true,
+                    matcher: AdvisoryMatch::DeviceModel {
+                        vendor_contains: "vtech".into(),
+                        model_contains: Some("vm901".into()),
+                        affected_firmware_below: Some("1.4.0".into()),
+                    },
+                    title: "Update your VTech VM901 baby monitor".into(),
+                    plain_summary: "Fixes remote stream access issue.".into(),
+                    steps: vec!["Open the MyVTech app and install firmware 1.4.0.".into()],
+                    unpatchable_workaround: None,
+                    source_url: None,
+                },
+                AdvisoryEntry {
+                    id: "HRT-IOT-DISHWASHER-001".into(),
+                    cve: Some("CVE-2026-0002".into()),
+                    urgency: AdvisoryUrgency::Recommended,
+                    actively_exploited: false,
+                    matcher: AdvisoryMatch::DeviceModel {
+                        vendor_contains: "bosch".into(),
+                        model_contains: Some("home connect".into()),
+                        affected_firmware_below: Some("2.5.0".into()),
+                    },
+                    title: "Update your Bosch Home Connect dishwasher".into(),
+                    plain_summary: "Fixes local Wi-Fi provisioning bug.".into(),
+                    steps: vec!["Install the update in the Home Connect app.".into()],
+                    unpatchable_workaround: None,
+                    source_url: None,
+                },
+            ],
+        };
+
+        // Household A: owns vulnerable VTech baby monitor + patched Bosch dishwasher
+        let vtech_vuln = DeviceFingerprint {
+            id: "lan-192.168.1.40".into(),
+            label: "Nursery Camera (192.168.1.40)".into(),
+            ip: Some("192.168.1.40".into()),
+            mac_vendor: Some("VTech".into()),
+            model: Some("VM901".into()),
+            firmware_version: Some("1.2.4".into()),
+            ..Default::default()
+        };
+        let bosch_patched = DeviceFingerprint {
+            id: "lan-192.168.1.41".into(),
+            label: "Bosch Home Connect Dishwasher (192.168.1.41)".into(),
+            ip: Some("192.168.1.41".into()),
+            mac_vendor: Some("BSH / Bosch".into()),
+            model: Some("Home Connect SHP878".into()),
+            firmware_version: Some("2.5.0".into()),
+            ..Default::default()
+        };
+        let findings_a = evaluate_devices(&[vtech_vuln, bosch_patched], &feed);
+        assert_eq!(findings_a.len(), 1);
+        assert_eq!(findings_a[0].advisory_id, "HRT-IOT-BABYMON-001");
+
+        // Household B: only owns an ASUS router & iPhone -> ZERO appliance noise
+        let asus_router = DeviceFingerprint {
+            id: "gw-1".into(),
+            label: "Your ASUSTeK router".into(),
+            mac_vendor: Some("ASUSTeK".into()),
+            is_gateway: true,
+            ..Default::default()
+        };
+        let iphone = DeviceFingerprint {
+            id: "lan-192.168.1.20".into(),
+            label: "iPhone".into(),
+            mac_vendor: Some("Apple".into()),
+            os_family: Some("ios".into()),
+            os_version: Some("27.3.1".into()),
+            ..Default::default()
+        };
+        assert!(evaluate_devices(&[asus_router, iphone], &feed).is_empty());
+
+        // Household C: owns VTech VM901 but firmware version is unknown -> no false positive
+        let vtech_unknown_fw = DeviceFingerprint {
+            id: "lan-192.168.1.42".into(),
+            label: "VTech VM901".into(),
+            mac_vendor: Some("VTech".into()),
+            model: Some("VM901".into()),
+            firmware_version: None,
+            ..Default::default()
+        };
+        assert!(evaluate_devices(&[vtech_unknown_fw], &feed).is_empty());
     }
 }

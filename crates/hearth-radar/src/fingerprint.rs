@@ -607,7 +607,9 @@ fn probe_gateway_upnp(gateway_ip: Ipv4Addr, timeout: Duration) -> Option<UpnpGat
             if host_matches && parsed.scheme() == "http" {
                 let port = parsed.port().unwrap_or(80);
                 let path = parsed.path();
-                if let Some(xml) = fetch_local_http_get(gateway_ip, port, path, timeout) {
+                if let Some(xml) =
+                    fetch_local_http_get_limited(gateway_ip, port, path, timeout, MAX_UPNP_XML_BYTES)
+                {
                     let desc = parse_upnp_root_desc(&xml);
                     info.manufacturer = desc.manufacturer;
                     info.model_name = desc.model_name;
@@ -648,17 +650,26 @@ pub fn parse_upnp_server_header(server: &str) -> Option<ObservedService> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UpnpRootDesc {
+    pub friendly_name: Option<String>,
     pub manufacturer: Option<String>,
     pub model_name: Option<String>,
+    pub model_number: Option<String>,
+    pub firmware_version: Option<String>,
     pub wan_control: Option<(String, String)>,
 }
 
-/// Extract manufacturer, modelName, and WANIPConnection/WANPPPConnection controlURL from UPnP XML.
+/// Extract friendlyName, manufacturer, modelName, modelNumber, firmwareVersion, and
+/// WANIPConnection/WANPPPConnection controlURL from UPnP device description XML.
 pub fn parse_upnp_root_desc(xml: &str) -> UpnpRootDesc {
+    let friendly_name = extract_html_tag(xml, "friendlyName");
     let manufacturer = extract_html_tag(xml, "manufacturer");
+    let model_number = extract_html_tag(xml, "modelNumber");
     let model_name = extract_html_tag(xml, "modelName")
-        .or_else(|| extract_html_tag(xml, "modelNumber"))
-        .or_else(|| extract_html_tag(xml, "friendlyName"));
+        .or_else(|| model_number.clone())
+        .or_else(|| friendly_name.clone());
+    let firmware_version = extract_html_tag(xml, "firmwareVersion")
+        .or_else(|| extract_html_tag(xml, "softwareVersion"))
+        .or_else(|| extract_html_tag(xml, "swVersion"));
 
     let mut wan_control = None;
     for chunk in xml.split("<service>") {
@@ -678,20 +689,35 @@ pub fn parse_upnp_root_desc(xml: &str) -> UpnpRootDesc {
     }
 
     UpnpRootDesc {
+        friendly_name,
         manufacturer,
         model_name,
+        model_number,
+        firmware_version,
         wan_control,
     }
 }
 
-fn fetch_local_http_get(ip: Ipv4Addr, port: u16, path: &str, timeout: Duration) -> Option<String> {
+pub(crate) fn fetch_local_http_get_limited(
+    ip: Ipv4Addr,
+    port: u16,
+    path: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    if !is_private_home_ipv4(ip) {
+        return None;
+    }
+    if path.contains('\r') || path.contains('\n') || !path.starts_with('/') || path.len() > 256 {
+        return None;
+    }
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!("GET {path} HTTP/1.0\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::new();
-    let _ = (&mut stream).take(MAX_UPNP_XML_BYTES as u64).read_to_end(&mut raw);
+    let _ = (&mut stream).take(max_bytes as u64).read_to_end(&mut raw);
     let text = String::from_utf8_lossy(&raw);
     let (_, body) = text
         .split_once("\r\n\r\n")

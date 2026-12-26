@@ -25,6 +25,8 @@ pub struct RadarScanOptions {
     pub gateway_only: bool,
     /// Skip mDNS listening (faster in tests or headless environments).
     pub skip_mdns: bool,
+    /// Skip LAN-wide SSDP / UPnP device discovery.
+    pub skip_ssdp: bool,
     /// Skip upstream ISP router / double-NAT & bridge-mode modem discovery.
     pub skip_upstream: bool,
     /// Socket connect/read timeout for gentle local fingerprinting.
@@ -38,6 +40,7 @@ impl Default for RadarScanOptions {
         Self {
             gateway_only: false,
             skip_mdns: false,
+            skip_ssdp: false,
             skip_upstream: false,
             probe_timeout: Duration::from_millis(900),
             max_home_neighbors: 64,
@@ -83,12 +86,32 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
         };
     }
 
-    // 3. Passive mDNS discovery (Apple iOS/macOS, HomeKit, printers, Sonos, Chromecasts, _ssh)
-    let mdns_map = if opts.skip_mdns {
-        std::collections::HashMap::new()
-    } else {
-        lan::discover_mdns_devices(Duration::from_millis(1600))
-    };
+    // 3. Passive mDNS + LAN-wide SSDP discovery concurrently (smart TVs, Matter appliances,
+    //    Apple iOS/macOS, HomeKit, Sonos, Roku, printers, NAS, cameras)
+    let (mdns_map, ssdp_map) = std::thread::scope(|s| {
+        let mdns_handle = s.spawn(|| {
+            if opts.skip_mdns {
+                std::collections::HashMap::new()
+            } else {
+                lan::discover_mdns_devices(Duration::from_millis(1600))
+            }
+        });
+        let ssdp_handle = s.spawn(|| {
+            if opts.gateway_only || opts.skip_ssdp {
+                std::collections::HashMap::new()
+            } else {
+                lan::discover_ssdp_devices(
+                    Duration::from_millis(1200),
+                    opts.probe_timeout,
+                    opts.max_home_neighbors,
+                )
+            }
+        });
+        (
+            mdns_handle.join().unwrap_or_default(),
+            ssdp_handle.join().unwrap_or_default(),
+        )
+    });
 
     // 4. Default gateway router (hop 1: home Wi-Fi router)
     let mut upstream_gateways = Vec::new();
@@ -98,6 +121,7 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
             net_ctx.gateway_mac.as_deref(),
             true,
             mdns_map.get(&gw_ip),
+            ssdp_map.get(&gw_ip),
             opts.probe_timeout,
         );
         devices.push(gw_dev);
@@ -135,7 +159,7 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
             seen.insert(local_ip);
         }
 
-        // Merge ARP neighbors and mDNS-discovered private LAN IPs.
+        // Merge ARP neighbors, passive mDNS, and LAN SSDP-discovered private LAN IPs.
         let mut targets: Vec<(Ipv4Addr, Option<String>)> = Vec::new();
         for n in &net_ctx.neighbors {
             if seen.insert(n.ip) {
@@ -147,6 +171,11 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
                 targets.push((ip, None));
             }
         }
+        for &ip in ssdp_map.keys() {
+            if fingerprint::is_private_home_ipv4(ip) && seen.insert(ip) {
+                targets.push((ip, None));
+            }
+        }
 
         for (ip, mac) in targets.into_iter().take(opts.max_home_neighbors) {
             let dev = build_device_fingerprint(
@@ -154,6 +183,7 @@ pub fn run_scan(opts: &RadarScanOptions, feed: &AdvisoryFeed) -> RadarReport {
                 mac.as_deref(),
                 false,
                 mdns_map.get(&ip),
+                ssdp_map.get(&ip),
                 opts.probe_timeout,
             );
             devices.push(dev);
@@ -219,6 +249,7 @@ fn build_device_fingerprint(
     mac: Option<&str>,
     is_gateway: bool,
     mdns: Option<&lan::MdnsDeviceInfo>,
+    ssdp: Option<&lan::SsdpDeviceInfo>,
     timeout: Duration,
 ) -> DeviceFingerprint {
     let mac_vendor = mac.and_then(oui::lookup_vendor).map(String::from);
@@ -228,8 +259,31 @@ fn build_device_fingerprint(
         fp.mac_vendor = mac_vendor.clone();
     }
 
-    // Enrich with passive mDNS metadata (Apple iPhone/iPad/Mac model, OS version, friendly name)
+    // Enrich with LAN SSDP / UPnP device metadata (smart TVs, Sonos, Roku, printers, NAS, IoT)
+    if let Some(s) = ssdp {
+        if fp.mac_vendor.is_none() {
+            fp.mac_vendor = s.manufacturer.clone();
+        }
+        if fp.model.is_none() {
+            fp.model = s.model_name.clone().or_else(|| s.model_number.clone());
+        }
+        if fp.firmware_version.is_none() {
+            fp.firmware_version = s.firmware_version.clone();
+        }
+        if !is_gateway {
+            if let Some(friendly) = &s.friendly_name {
+                if !friendly.is_empty() {
+                    fp.label = format!("{friendly} ({ip})");
+                }
+            }
+        }
+    }
+
+    // Enrich with passive mDNS metadata (Apple iPhone/iPad/Mac, Matter appliances, HomeKit, printers)
     if let Some(m) = mdns {
+        if fp.mac_vendor.is_none() {
+            fp.mac_vendor = m.vendor.clone();
+        }
         if fp.model.is_none() {
             fp.model = m.model.clone();
         }
@@ -239,7 +293,13 @@ fn build_device_fingerprint(
         if fp.os_version.is_none() {
             fp.os_version = m.os_version.clone();
         }
-        if !m.friendly_name.is_empty() && !is_gateway {
+        if fp.firmware_version.is_none() {
+            fp.firmware_version = m.firmware_version.clone();
+        }
+        if !m.friendly_name.is_empty()
+            && !is_gateway
+            && (fp.label.is_empty() || fp.label == ip.to_string())
+        {
             fp.label = format!("{} ({ip})", m.friendly_name);
         }
     }

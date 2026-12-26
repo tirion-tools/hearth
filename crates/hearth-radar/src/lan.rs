@@ -5,13 +5,20 @@
 //!   HomeKit, printers, Sonos, Chromecasts, advertised `_ssh._tcp` & `_http._tcp`)
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::fingerprint::is_private_home_ipv4;
+use crate::fingerprint::{
+    fetch_local_http_get_limited, is_private_home_ipv4, parse_upnp_root_desc,
+};
+
+/// Hard cap on SSDP device XML body read per LAN gadget (16 KiB).
+const MAX_SSDP_DEVICE_XML_BYTES: usize = 16 * 1024;
+/// Maximum unique LAN gadgets queried over SSDP in one scan.
+const MAX_SSDP_DEVICES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,12 +52,24 @@ pub struct NetworkContext {
     pub neighbors: Vec<LanNeighbor>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MdnsDeviceInfo {
     pub friendly_name: String,
+    pub vendor: Option<String>,
     pub model: Option<String>,
     pub os_family: Option<String>,
     pub os_version: Option<String>,
+    pub firmware_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsdpDeviceInfo {
+    pub friendly_name: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model_name: Option<String>,
+    pub model_number: Option<String>,
+    pub firmware_version: Option<String>,
+    pub server_banner: Option<String>,
 }
 
 /// Discover the default gateway, local IPv4, and ARP neighbors while enforcing the
@@ -206,8 +225,9 @@ fn looks_like_mac(tok: &str) -> bool {
 }
 
 /// Passively browse common home mDNS/DNS-SD service types for `listen_duration` to identify
-/// Apple iPhones/iPads/Macs (with exact model & OS build TXT records), HomeKit, Sonos, printers,
-/// Chromecasts, and advertised SSH/HTTP devices.
+/// Apple iPhones/iPads/Macs (with exact model & OS build TXT records), Matter smart appliances
+/// (dishwashers, fridges, locks, plugs), HomeKit, Sonos, printers, Chromecasts, NAS/SMB shares,
+/// and advertised SSH/HTTP devices.
 pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, MdnsDeviceInfo> {
     let mut devices: HashMap<Ipv4Addr, MdnsDeviceInfo> = HashMap::new();
     let Ok(mdns) = ServiceDaemon::new() else {
@@ -218,9 +238,14 @@ pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, Mdn
         "_companion-link._tcp.local.",
         "_airplay._tcp.local.",
         "_hap._tcp.local.",
+        "_matter._tcp.local.",
+        "_matterc._tcp.local.",
         "_ipp._tcp.local.",
+        "_printer._tcp.local.",
         "_googlecast._tcp.local.",
         "_sonos._tcp.local.",
+        "_smb._tcp.local.",
+        "_esphomelib._tcp.local.",
         "_ssh._tcp.local.",
         "_http._tcp.local.",
     ];
@@ -247,25 +272,54 @@ pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, Mdn
                         continue;
                     }
 
-                    let friendly = info
-                        .get_fullname()
-                        .split('.')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-
                     let props = info.get_properties();
+                    let friendly = props
+                        .get_property_val_str("fn")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            info.get_fullname()
+                                .split('.')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string()
+                        });
+
+                    let vendor = props
+                        .get_property_val_str("usb_MFG")
+                        .or_else(|| props.get_property_val_str("mfg"))
+                        .or_else(|| props.get_property_val_str("manufacturer"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(80).collect());
+
                     let model = props
                         .get_property_val_str("model")
                         .or_else(|| props.get_property_val_str("md"))
                         .or_else(|| props.get_property_val_str("ty"))
-                        .map(String::from);
+                        .or_else(|| props.get_property_val_str("usb_MDL"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(120).collect());
 
                     let os_version = props
                         .get_property_val_str("osvers")
                         .or_else(|| props.get_property_val_str("rpOS"))
-                        .map(String::from);
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(64).collect());
+
+                    let firmware_version = props
+                        .get_property_val_str("fv")
+                        .or_else(|| props.get_property_val_str("fw"))
+                        .or_else(|| props.get_property_val_str("pv"))
+                        .or_else(|| props.get_property_val_str("swver"))
+                        .or_else(|| props.get_property_val_str("version"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(64).collect());
 
                     let os_family = infer_mdns_os_family(model.as_deref(), info.get_type());
 
@@ -273,6 +327,9 @@ pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, Mdn
                         let entry = devices.entry(ip).or_default();
                         if entry.friendly_name.is_empty() && !friendly.is_empty() {
                             entry.friendly_name = friendly.clone();
+                        }
+                        if entry.vendor.is_none() && vendor.is_some() {
+                            entry.vendor = vendor.clone();
                         }
                         if entry.model.is_none() && model.is_some() {
                             entry.model = model.clone();
@@ -283,6 +340,9 @@ pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, Mdn
                         if entry.os_version.is_none() && os_version.is_some() {
                             entry.os_version = os_version.clone();
                         }
+                        if entry.firmware_version.is_none() && firmware_version.is_some() {
+                            entry.firmware_version = firmware_version.clone();
+                        }
                     }
                 }
             }
@@ -292,6 +352,209 @@ pub fn discover_mdns_devices(listen_duration: Duration) -> HashMap<Ipv4Addr, Mdn
 
     let _ = mdns.shutdown();
     devices
+}
+
+/// Discover household gadgets across the local LAN using one unprivileged SSDP `M-SEARCH`
+/// multicast (`ST: ssdp:all`) to `239.255.255.250:1900` (smart TVs, Sonos, Roku, printers,
+/// NAS boxes, Philips Hue, IP cameras, smart appliances).
+///
+/// Security & SSRF invariants:
+/// - Accepts UDP replies strictly from private RFC 1918 LAN senders (`is_private_home_ipv4`).
+/// - Refuses any `LOCATION:` URL that is not `http://` with a literal IPv4 matching the exact
+///   UDP sender IP (blocks SSRF to `169.254.169.254`, `127.0.0.1`, public IPs, DNS names, or
+///   other LAN hosts).
+/// - Caps device count at 32, XML body size at 16 KiB, and per-device HTTP timeout at 600 ms.
+pub fn discover_ssdp_devices(
+    listen_duration: Duration,
+    http_timeout: Duration,
+    max_devices: usize,
+) -> HashMap<Ipv4Addr, SsdpDeviceInfo> {
+    let mut out: HashMap<Ipv4Addr, SsdpDeviceInfo> = HashMap::new();
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return out;
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+
+    let msearch = concat!(
+        "M-SEARCH * HTTP/1.1\r\n",
+        "HOST: 239.255.255.250:1900\r\n",
+        "MAN: \"ssdp:discover\"\r\n",
+        "MX: 1\r\n",
+        "ST: ssdp:all\r\n",
+        "\r\n"
+    );
+    if sock.send_to(msearch.as_bytes(), "239.255.255.250:1900").is_err() {
+        return out;
+    }
+
+    let cap = max_devices.clamp(1, MAX_SSDP_DEVICES);
+    // Map each responding private LAN IP -> (first validated LOCATION, first SERVER banner)
+    let mut candidates: HashMap<Ipv4Addr, (Option<(Ipv4Addr, u16, String)>, Option<String>)> =
+        HashMap::new();
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + listen_duration;
+
+    while Instant::now() < deadline && candidates.len() < cap {
+        let Ok((n, src)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let IpAddr::V4(src_ip) = src.ip() else {
+            continue;
+        };
+        if !is_private_home_ipv4(src_ip) {
+            continue;
+        }
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        let (loc_raw, srv_raw) = parse_ssdp_response(&resp);
+        let validated_loc = loc_raw
+            .as_deref()
+            .and_then(|u| validate_ssdp_location(u, src_ip));
+        let entry = candidates.entry(src_ip).or_insert((None, None));
+        if entry.0.is_none() && validated_loc.is_some() {
+            entry.0 = validated_loc;
+        }
+        if entry.1.is_none() && srv_raw.is_some() {
+            entry.1 = srv_raw;
+        }
+    }
+
+    let fetch_timeout = http_timeout.min(Duration::from_millis(600));
+    for (ip, (loc, srv)) in candidates {
+        let mut info = if let Some((loc_ip, port, path)) = loc {
+            if let Some(xml) = fetch_local_http_get_limited(
+                loc_ip,
+                port,
+                &path,
+                fetch_timeout,
+                MAX_SSDP_DEVICE_XML_BYTES,
+            ) {
+                parse_ssdp_device_xml(&xml, srv.as_deref())
+            } else {
+                parse_ssdp_device_xml("", srv.as_deref())
+            }
+        } else {
+            parse_ssdp_device_xml("", srv.as_deref())
+        };
+        if info.server_banner.is_none() {
+            info.server_banner = srv.map(|s| s.chars().take(120).collect());
+        }
+        if info.friendly_name.is_some()
+            || info.manufacturer.is_some()
+            || info.model_name.is_some()
+            || info.firmware_version.is_some()
+            || info.server_banner.is_some()
+        {
+            out.insert(ip, info);
+        }
+    }
+
+    out
+}
+
+/// Extract `LOCATION` and `SERVER` headers from a raw SSDP UDP response packet.
+pub fn parse_ssdp_response(raw: &str) -> (Option<String>, Option<String>) {
+    let mut location = None;
+    let mut server = None;
+    for line in raw.lines().take(32) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if kl == "location" && location.is_none() {
+            location = Some(val.chars().take(256).collect());
+        } else if kl == "server" && server.is_none() {
+            server = Some(val.chars().take(120).collect());
+        }
+    }
+    (location, server)
+}
+
+/// Strictly validate an SSDP `LOCATION:` URL against SSRF before any HTTP fetch:
+/// - Scheme must be `http`
+/// - Host must be a literal RFC 1918 IPv4 matching `expected_sender` (no DNS names, no redirects
+///   to loopback, cloud metadata `169.254.169.254`, public IPs, or unrelated LAN devices)
+/// - Path must start with `/`, contain no CR/LF, and stay within 256 bytes.
+pub fn validate_ssdp_location(
+    location: &str,
+    expected_sender: Ipv4Addr,
+) -> Option<(Ipv4Addr, u16, String)> {
+    if !is_private_home_ipv4(expected_sender) {
+        return None;
+    }
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_ip = parsed.host_str()?.parse::<Ipv4Addr>().ok()?;
+    if host_ip != expected_sender || !is_private_home_ipv4(host_ip) {
+        return None;
+    }
+    let port = parsed.port().unwrap_or(80);
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    if !path.starts_with('/') || path.len() > 256 || path.contains('\r') || path.contains('\n') {
+        return None;
+    }
+    Some((host_ip, port, path))
+}
+
+/// Parse UPnP device description XML plus optional SSDP `SERVER:` header into [`SsdpDeviceInfo`].
+pub fn parse_ssdp_device_xml(xml: &str, server_banner: Option<&str>) -> SsdpDeviceInfo {
+    let desc = parse_upnp_root_desc(xml);
+    let firmware_version = desc
+        .firmware_version
+        .or_else(|| server_banner.and_then(extract_ssdp_server_firmware));
+    SsdpDeviceInfo {
+        friendly_name: desc.friendly_name,
+        manufacturer: desc.manufacturer,
+        model_name: desc.model_name,
+        model_number: desc.model_number,
+        firmware_version,
+        server_banner: server_banner.map(|s| s.trim().chars().take(120).collect()),
+    }
+}
+
+/// Extract a meaningful product firmware/OS version from an SSDP `SERVER:` banner while
+/// ignoring generic protocol tokens (`UPnP/1.1`, `HTTP/1.1`, `DLNADOC/1.50`, `Linux/4.x`).
+fn extract_ssdp_server_firmware(server: &str) -> Option<String> {
+    const IGNORED_PRODUCTS: &[&str] = &[
+        "upnp", "http", "dlnadoc", "linux", "unix", "windows", "posix", "darwin", "freebsd",
+    ];
+    for tok in server.split_whitespace() {
+        let Some((prod, ver)) = tok.split_once('/') else {
+            continue;
+        };
+        let prod_l = prod.trim().to_ascii_lowercase();
+        if prod_l.is_empty() || IGNORED_PRODUCTS.contains(&prod_l.as_str()) {
+            continue;
+        }
+        let clean_ver: String = ver
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        if clean_ver.contains('.') && clean_ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(clean_ver.chars().take(48).collect());
+        }
+    }
+    None
 }
 
 fn infer_mdns_os_family(model: Option<&str>, service_type: &str) -> Option<String> {

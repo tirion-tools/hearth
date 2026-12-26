@@ -26,6 +26,7 @@ pub fn fingerprint_local_host() -> DeviceFingerprint {
         os_family: Some(os_family),
         os_version,
         model: None,
+        firmware_version: None,
         installed_apps,
         services: Vec::new(),
         upnp_forwarded_ports: Vec::new(),

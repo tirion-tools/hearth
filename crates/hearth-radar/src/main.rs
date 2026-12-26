@@ -29,6 +29,9 @@ enum Commands {
         /// Skip mDNS discovery (faster in headless/CI environments).
         #[arg(long)]
         skip_mdns: bool,
+        /// Skip LAN-wide SSDP / UPnP device discovery.
+        #[arg(long)]
+        skip_ssdp: bool,
         /// Skip upstream ISP router / double-NAT & bridge-mode modem discovery.
         #[arg(long)]
         skip_upstream: bool,
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
         Commands::Scan {
             gateway_only,
             skip_mdns,
+            skip_ssdp,
             skip_upstream,
             json,
             verbose,
@@ -78,6 +82,7 @@ fn main() -> ExitCode {
             let opts = RadarScanOptions {
                 gateway_only,
                 skip_mdns,
+                skip_ssdp,
                 skip_upstream,
                 probe_timeout: Duration::from_millis(timeout_ms.clamp(100, 5000)),
                 ..Default::default()
@@ -199,6 +204,15 @@ fn print_plain_report(report: &hearth_radar::RadarReport, verbose: bool) {
         println!("Discovered Devices (local only, never uploaded):");
         for d in &report.devices {
             println!("  - {}", d.label);
+            if let Some(vendor) = &d.mac_vendor {
+                println!("      Vendor: {vendor}");
+            }
+            if let Some(model) = &d.model {
+                println!("      Model: {model}");
+            }
+            if let Some(fw) = &d.firmware_version {
+                println!("      Firmware: {fw}");
+            }
             if let Some(v) = &d.os_version {
                 println!(
                     "      OS: {} {v}",

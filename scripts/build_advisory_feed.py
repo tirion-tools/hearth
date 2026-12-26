@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -33,6 +34,7 @@ CONSUMER_KEV_VENDORS = {
     "google",
     "mozilla",
     "microsoft",
+    "brave",
     "asus",
     "asustek",
     "tp-link",
@@ -48,6 +50,34 @@ CONSUMER_KEV_VENDORS = {
     "mikrotik",
     "zyxel",
     "belkin",
+    "eero",
+    "arris",
+    "hitron",
+    "sagemcom",
+    "technicolor",
+    "samsung",
+    "lg electronics",
+    "sony",
+    "roku",
+    "sonos",
+    "philips",
+    "hp ",
+    "hewlett-packard",
+    "epson",
+    "canon",
+    "brother",
+    "ring",
+    "arlo",
+    "eufy",
+    "wyze",
+    "vtech",
+    "bosch",
+    "whirlpool",
+    "ecobee",
+    "tuya",
+    "netatmo",
+    "lutron",
+    "shelly",
     "dropbear",
     "openssh",
     "openwrt",
@@ -58,7 +88,13 @@ CONSUMER_KEV_VENDORS = {
 
 
 def fetch_json(url: str) -> Any | None:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    headers = {"User-Agent": USER_AGENT}
+    if url.startswith("https://api.github.com/"):
+        headers["Accept"] = "application/vnd.github+json"
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
             raw = resp.read(16 * 1024 * 1024)

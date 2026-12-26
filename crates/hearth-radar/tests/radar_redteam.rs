@@ -138,3 +138,77 @@ Tracing route to 1.1.1.1 over a maximum of 4 hops
     let parsed_bell = parse_http_response(bell_http, 80).unwrap();
     assert_eq!(parsed_bell.inferred_vendor.as_deref(), Some("Bell"));
 }
+
+#[test]
+fn redteam_ssdp_location_refuses_ssrf_and_extracts_household_appliances() {
+    use hearth_radar::lan::{
+        parse_ssdp_device_xml, parse_ssdp_response, validate_ssdp_location,
+    };
+
+    let sender = Ipv4Addr::new(192, 168, 1, 55);
+
+    // 1. Valid LAN SSDP LOCATION pointing back to the exact RFC 1918 sender is accepted.
+    assert_eq!(
+        validate_ssdp_location("http://192.168.1.55:8060/dial/dd.xml", sender),
+        Some((sender, 8060, "/dial/dd.xml".to_string()))
+    );
+
+    // 2. SSRF attacks via poisoned SSDP LOCATION headers MUST ALL be rejected!
+    let evil_locations = [
+        "http://169.254.169.254/latest/meta-data/",     // Cloud metadata SSRF
+        "http://127.0.0.1:8080/api/snapshot",           // Loopback Hearth dashboard SSRF
+        "http://192.168.1.1/admin/reboot",              // Cross-LAN host redirect (mismatch sender)
+        "http://203.0.113.10/evil.xml",                 // Public internet redirect
+        "http://rebind.attacker.example/desc.xml",      // DNS name (DNS rebinding vector)
+        "https://192.168.1.55/desc.xml",                // Non-http scheme
+        "file:///etc/passwd",                           // Local file scheme
+        "http://user:pass@192.168.1.55/desc.xml",       // Embedded credentials
+        "http://192.168.1.55/desc.xml\r\nX-Evil: 1",    // CRLF header smuggling
+    ];
+    for loc in evil_locations {
+        assert!(
+            validate_ssdp_location(loc, sender).is_none(),
+            "SSDP SSRF must reject {loc:?}"
+        );
+    }
+
+    // 3. Parse real-world SSDP UDP response + Samsung/LG/Roku/Bosch device XML
+    let ssdp_pkt = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "CACHE-CONTROL: max-age=1800\r\n",
+        "LOCATION: http://192.168.1.55:9197/dmr\r\n",
+        "SERVER: Linux/4.14 UPnP/1.1 Samsung-Tizen/7.0.1\r\n",
+        "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+    );
+    let (loc, srv) = parse_ssdp_response(ssdp_pkt);
+    assert_eq!(loc.as_deref(), Some("http://192.168.1.55:9197/dmr"));
+    assert_eq!(srv.as_deref(), Some("Linux/4.14 UPnP/1.1 Samsung-Tizen/7.0.1"));
+
+    let tv_xml = concat!(
+        "<root><device>",
+        "<friendlyName>Living Room Samsung QN90C</friendlyName>",
+        "<manufacturer>Samsung Electronics</manufacturer>",
+        "<modelName>QN65QN90C</modelName>",
+        "<modelNumber>QN90C</modelNumber>",
+        "</device></root>"
+    );
+    let tv = parse_ssdp_device_xml(tv_xml, srv.as_deref());
+    assert_eq!(tv.friendly_name.as_deref(), Some("Living Room Samsung QN90C"));
+    assert_eq!(tv.manufacturer.as_deref(), Some("Samsung Electronics"));
+    assert_eq!(tv.model_name.as_deref(), Some("QN65QN90C"));
+    assert_eq!(tv.firmware_version.as_deref(), Some("7.0.1"));
+
+    // 4. Explicit <firmwareVersion> tag overrides generic SERVER header
+    let cam_xml = concat!(
+        "<root><device>",
+        "<friendlyName>Nursery Monitor</friendlyName>",
+        "<manufacturer>VTech</manufacturer>",
+        "<modelName>VM901</modelName>",
+        "<firmwareVersion>1.2.4</firmwareVersion>",
+        "</device></root>"
+    );
+    let cam = parse_ssdp_device_xml(cam_xml, Some("Linux/3.10 UPnP/1.0"));
+    assert_eq!(cam.manufacturer.as_deref(), Some("VTech"));
+    assert_eq!(cam.model_name.as_deref(), Some("VM901"));
+    assert_eq!(cam.firmware_version.as_deref(), Some("1.2.4"));
+}
