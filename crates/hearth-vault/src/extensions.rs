@@ -1009,6 +1009,7 @@ fn user_home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
+#[cfg(target_os = "linux")]
 fn is_real_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.is_file() && !m.file_type().is_symlink())
