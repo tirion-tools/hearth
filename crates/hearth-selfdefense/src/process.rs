@@ -105,30 +105,24 @@ fn harden_macos() -> HardeningStatus {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_debugger() -> Option<TamperAlert> {
-    let mut mib: [libc::c_int; 4] = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        unsafe { libc::getpid() },
-    ];
-    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<libc::kinfo_proc>();
-    // SAFETY: sysctl fills `info` up to `size` bytes for the current process PID.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&mut info as *mut libc::kinfo_proc).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && (info.kp_proc.p_flag & libc::P_TRACED) != 0 {
-        return Some(TamperAlert::new(
-            crate::TamperKind::DebuggerAttached,
-            "macos_kinfo_proc_p_traced=1",
-        ));
+    // On XNU/Darwin (`bsd/sys/proc.h`), `P_TRACED` is `0x00000800` in the process `flags` bitmask.
+    const DARWIN_P_TRACED: u64 = 0x0000_0800;
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "flags=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let hex_str = String::from_utf8_lossy(&out.stdout);
+    if let Ok(flags) = u64::from_str_radix(hex_str.trim(), 16) {
+        if (flags & DARWIN_P_TRACED) != 0 {
+            return Some(TamperAlert::new(
+                crate::TamperKind::DebuggerAttached,
+                format!("macos_proc_flags_p_traced=0x{flags:x}"),
+            ));
+        }
     }
     None
 }
