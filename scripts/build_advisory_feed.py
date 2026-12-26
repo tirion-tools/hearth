@@ -77,16 +77,16 @@ def version_tuple(v: str) -> tuple[int, ...]:
 
 
 def collect_apple_advisories() -> list[dict[str, Any]]:
-    """Query Apple's official public `gdmf.apple.com/v2/pmv` catalog for latest iOS/macOS."""
+    """Query Apple's public `gdmf.apple.com/v2/pmv` catalog, falling back to `endoflife.date`
+    when running on Linux hosts without Apple's private Root CA."""
     data = fetch_json("https://gdmf.apple.com/v2/pmv")
-    if not isinstance(data, dict):
-        return []
-    public_sets = data.get("PublicAssetSets") or data.get("AssetSets") or {}
+    public_sets = (data.get("PublicAssetSets") or data.get("AssetSets") or {}) if isinstance(data, dict) else {}
     out: list[dict[str, Any]] = []
 
-    for key, os_family, label, steps in [
+    for key, eol_slug, os_family, label, steps in [
         (
             "iOS",
+            "ios",
             "ios",
             "iPhone / iPad (iOS)",
             [
@@ -97,6 +97,7 @@ def collect_apple_advisories() -> list[dict[str, Any]]:
         (
             "macOS",
             "macos",
+            "macos",
             "Mac (macOS)",
             [
                 "On your Mac, open System Settings -> General -> Software Update.",
@@ -104,19 +105,25 @@ def collect_apple_advisories() -> list[dict[str, Any]]:
             ],
         ),
     ]:
+        latest: str | None = None
         entries = public_sets.get(key)
-        if not isinstance(entries, list) or not entries:
+        if isinstance(entries, list) and entries:
+            versions = [
+                str(e.get("ProductVersion", "")).strip()
+                for e in entries
+                if isinstance(e, dict) and e.get("ProductVersion")
+            ]
+            versions = [v for v in versions if v and v[0].isdigit()]
+            if versions:
+                latest = max(versions, key=version_tuple)
+        if not latest:
+            cycles = fetch_json(f"https://endoflife.date/api/{eol_slug}.json")
+            if isinstance(cycles, list) and cycles:
+                cand = str(cycles[0].get("latest", "")).strip()
+                if cand and cand[0].isdigit():
+                    latest = cand
+        if not latest:
             continue
-        versions = [
-            str(e.get("ProductVersion", "")).strip()
-            for e in entries
-            if isinstance(e, dict) and e.get("ProductVersion")
-        ]
-        versions = [v for v in versions if v and v[0].isdigit()]
-        if not versions:
-            continue
-        latest = max(versions, key=version_tuple)
-        # Keep the major.minor floor cleanly (e.g., if latest is 18.4.1, nudge devices < 18.4.1)
         out.append(
             {
                 "id": f"HRT-FAST-APPLE-{os_family.upper()}",
@@ -213,7 +220,7 @@ def collect_edge_advisory() -> list[dict[str, Any]]:
     data = fetch_json("https://edgeupdates.microsoft.com/api/products?view=enterprise")
     if not isinstance(data, list):
         return []
-    desktop_versions: list[str] = []
+    latest_by_platform: dict[str, str] = {}
     for product in data:
         if not isinstance(product, dict) or product.get("Product") != "Stable":
             continue
@@ -223,11 +230,13 @@ def collect_edge_advisory() -> list[dict[str, Any]]:
             plat = str(rel.get("Platform", "")).lower()
             ver = str(rel.get("ProductVersion", "")).strip()
             if plat in {"windows", "linux", "macos"} and ver:
-                desktop_versions.append(ver)
-    if not desktop_versions:
+                cur = latest_by_platform.get(plat)
+                if cur is None or parse_version_tuple(ver) > parse_version_tuple(cur):
+                    latest_by_platform[plat] = ver
+    if not latest_by_platform:
         return []
-    # Use minimum across desktop platforms so Linux/macOS lag never causes false positives.
-    floor_ver = min(desktop_versions, key=parse_version_tuple)
+    # Take the newest release per platform, then the minimum across platforms so a 24h Linux/macOS lag never false-positives.
+    floor_ver = min(latest_by_platform.values(), key=parse_version_tuple)
     return [
         {
             "id": "HRT-FAST-EDGE",
