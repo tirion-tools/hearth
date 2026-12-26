@@ -377,3 +377,198 @@ fn redteam_catches_lazarus_blindingcan_chromelevator_and_injected_browser_module
         .is_none()
     );
 }
+
+#[test]
+fn redteam_sleeper_extensions_domain_join_policy_gate_and_hmac_baseline_tamper() {
+    use std::collections::BTreeMap;
+    use hearth_selfdefense::integrity::{load_or_create_hmac_key, save_signed_json};
+    use hearth_vault::{
+        DomainJoinStatus, ExtensionBaseline, ExtensionFindingKind, IncidentSeverity,
+        InstalledExtensionRecord, ManagedPolicyEntry, PersistenceBaseline, PersistenceEntry,
+        PersistenceFindingKind, evaluate_extensions_and_policies, evaluate_persistence_entries,
+        run_extension_audit, run_persistence_audit,
+    };
+
+    // 1. Sleeper browser extension silently jumps from v1.0 (storage only) -> v1.1 (adds cookies + <all_urls>)
+    let mut prev_map = BTreeMap::new();
+    let v1 = InstalledExtensionRecord {
+        browser: "Google Chrome".into(),
+        profile: "Default".into(),
+        id: "abcdefghijklmnopabcdefghijklmnop".into(),
+        name: "Free PDF Helper".into(),
+        version: "1.0.0".into(),
+        permissions: vec!["storage".into()],
+        host_permissions: vec![],
+        install_path: "/home/user/.config/google-chrome/Default/Extensions/abc/1.0.0".into(),
+        suspicious_unpacked_path: false,
+        script_red_flags: vec![],
+        manifest_sha256: "aaa".into(),
+    };
+    prev_map.insert(
+        "Google Chrome::Default::abcdefghijklmnopabcdefghijklmnop".into(),
+        v1,
+    );
+    let baseline = ExtensionBaseline {
+        schema_version: 1,
+        extensions: prev_map,
+    };
+
+    let v1_1_sleeper = InstalledExtensionRecord {
+        browser: "Google Chrome".into(),
+        profile: "Default".into(),
+        id: "abcdefghijklmnopabcdefghijklmnop".into(),
+        name: "Free PDF Helper".into(),
+        version: "1.1.0".into(),
+        permissions: vec!["storage".into(), "cookies".into()],
+        host_permissions: vec!["<all_urls>".into()],
+        install_path: "/home/user/.config/google-chrome/Default/Extensions/abc/1.1.0".into(),
+        suspicious_unpacked_path: false,
+        script_red_flags: vec!["reads_browser_cookies_and_sends_network_requests".into()],
+        manifest_sha256: "bbb".into(),
+    };
+
+    let home_pc = DomainJoinStatus {
+        domain_joined: false,
+        evidence: "Personal / non-domain-joined PC".into(),
+    };
+    let work_pc = DomainJoinStatus {
+        domain_joined: true,
+        evidence: "AzureAdJoined = YES".into(),
+    };
+
+    let official_policy = ManagedPolicyEntry {
+        browser: "Google Chrome".into(),
+        source_path: "/etc/opt/chrome/policies/managed/corp.json".into(),
+        policy_key: "ExtensionInstallForcelist".into(),
+        raw_value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;https://clients2.google.com/service/update2/crx".into(),
+        official_store_url: true,
+    };
+    let evil_policy = ManagedPolicyEntry {
+        browser: "Google Chrome".into(),
+        source_path: "/etc/opt/chrome/policies/managed/hijack.json".into(),
+        policy_key: "ExtensionInstallForcelist".into(),
+        raw_value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;https://evil-crx.example/update.xml".into(),
+        official_store_url: false,
+    };
+
+    // 2. On a NON-domain-joined home PC, even managed_browser_trusted=true MUST STILL FLAG CRITICAL!
+    let mut home_findings = Vec::new();
+    evaluate_extensions_and_policies(
+        &[v1_1_sleeper],
+        &[official_policy.clone()],
+        Some(&baseline),
+        &home_pc,
+        true,
+        &mut home_findings,
+    );
+    assert!(home_findings.iter().any(|f| f.kind == ExtensionFindingKind::ManagedPolicyHijackHomePc
+        && f.severity == IncidentSeverity::Critical));
+    assert!(home_findings
+        .iter()
+        .any(|f| f.kind == ExtensionFindingKind::SleeperPermissionCreep));
+    assert!(home_findings
+        .iter()
+        .any(|f| f.kind == ExtensionFindingKind::SuspiciousExtensionScript));
+
+    // 3. On a genuinely domain-joined work PC: official store policy is quiet when trusted,
+    //    but an untrusted custom update URL is STILL Critical!
+    let mut work_findings = Vec::new();
+    evaluate_extensions_and_policies(
+        &[],
+        &[official_policy, evil_policy],
+        None,
+        &work_pc,
+        true,
+        &mut work_findings,
+    );
+    assert_eq!(work_findings.len(), 1);
+    assert_eq!(
+        work_findings[0].kind,
+        ExtensionFindingKind::ManagedPolicyUntrustedUrl
+    );
+
+    // 4. Silent persistence watchdog catches browser --load-extension hijack, powershell -enc, and new startup entry
+    let mut prev_pers = BTreeMap::new();
+    prev_pers.insert(
+        "autostart:known".into(),
+        PersistenceEntry {
+            id: "autostart:known".into(),
+            category: "Linux Autostart".into(),
+            source_path: "/home/u/.config/autostart/ok.desktop".into(),
+            command: "/usr/bin/nm-applet".into(),
+        },
+    );
+    let pers_base = PersistenceBaseline {
+        schema_version: 1,
+        entries: prev_pers,
+    };
+    let current_pers = vec![
+        PersistenceEntry {
+            id: "autostart:hijack".into(),
+            category: "Linux Autostart".into(),
+            source_path: "/home/u/.config/autostart/chrome.desktop".into(),
+            command: "google-chrome --load-extension=/tmp/stealer".into(),
+        },
+        PersistenceEntry {
+            id: "reg:ps".into(),
+            category: "Windows Startup Registry".into(),
+            source_path: "HKCU\\...\\Run\\Updater".into(),
+            command: "powershell.exe -w hidden -enc SQBFAFgA".into(),
+        },
+        PersistenceEntry {
+            id: "autostart:brandnew".into(),
+            category: "Linux Autostart".into(),
+            source_path: "/home/u/.config/autostart/newapp.desktop".into(),
+            command: "/usr/bin/some-new-app".into(),
+        },
+    ];
+    let mut pers_findings = Vec::new();
+    evaluate_persistence_entries(&current_pers, Some(&pers_base), &mut pers_findings);
+    assert!(pers_findings
+        .iter()
+        .any(|f| f.kind == PersistenceFindingKind::BrowserShortcutOrLaunchHijack));
+    assert!(pers_findings
+        .iter()
+        .any(|f| f.kind == PersistenceFindingKind::SuspiciousPersistenceCommand));
+    assert!(pers_findings
+        .iter()
+        .any(|f| f.kind == PersistenceFindingKind::NewPersistenceEntry));
+
+    // 5. Tampered HMAC baselines MUST trigger BaselineTampered Critical!
+    let tmp_dir = std::env::temp_dir().join(format!("hearth-base-tamper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key = load_or_create_hmac_key(&tmp_dir.join("k")).unwrap();
+    let ext_b = tmp_dir.join("ext-base.json");
+    let pers_b = tmp_dir.join("pers-base.json");
+    save_signed_json(&ext_b, &baseline, &key).unwrap();
+    save_signed_json(&pers_b, &pers_base, &key).unwrap();
+
+    // Flip bytes to simulate malware poisoning baselines
+    let bad_ext = std::fs::read_to_string(&ext_b)
+        .unwrap()
+        .replace("1.0.0", "9.9.9");
+    std::fs::write(&ext_b, bad_ext).unwrap();
+    let bad_pers = std::fs::read_to_string(&pers_b)
+        .unwrap()
+        .replace("nm-applet", "evil-app");
+    std::fs::write(&pers_b, bad_pers).unwrap();
+
+    let ext_rep = run_extension_audit(Some(&ext_b), Some(&key), false, false);
+    assert!(
+        ext_rep
+            .findings
+            .iter()
+            .any(|f| f.kind == ExtensionFindingKind::BaselineTampered),
+        "must detect tampered extension baseline"
+    );
+    let pers_rep = run_persistence_audit(Some(&pers_b), Some(&key), false);
+    assert!(
+        pers_rep
+            .findings
+            .iter()
+            .any(|f| f.kind == PersistenceFindingKind::BaselineTampered),
+        "must detect tampered persistence baseline"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

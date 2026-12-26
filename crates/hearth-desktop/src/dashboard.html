@@ -154,6 +154,7 @@
     </div>
 
     <div class="foot">
+      Real Tirion Hearth alerts never show a phone number, never ask for payment, and never ask you to install remote-control software.<br>
       Tirion Hearth · Zero accounts · Zero cloud telemetry · Open source (GPLv3)
     </div>
   </main>
@@ -208,6 +209,20 @@
           summary: a.plain_summary,
           steps: [a.action],
           detail: a.technical_detail,
+        })),
+        ...(data.extension_findings || []).map(f => ({
+          urgent: f.severity === "critical",
+          title: f.title,
+          summary: f.plain_summary,
+          steps: [f.action],
+          detail: f.technical_detail,
+        })),
+        ...(data.persistence_findings || []).map(f => ({
+          urgent: f.severity === "critical",
+          title: f.title,
+          summary: f.plain_summary,
+          steps: [f.action],
+          detail: f.technical_detail,
         })),
         ...(data.radar_findings || []).map(f => ({
           urgent: f.urgency === "urgent",

@@ -103,6 +103,25 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Audit installed Chrome/Brave/Edge/Firefox extensions for sleeper permission creep, sideloads, and managed policy hijacks.
+    AuditExtensions {
+        #[arg(long)]
+        json: bool,
+        /// Accept the current extension list as the new HMAC-signed baseline after reviewing findings.
+        #[arg(long)]
+        accept_baseline: bool,
+        /// Acknowledge an official-store corporate browser policy (strictly refused on non-domain-joined home PCs).
+        #[arg(long)]
+        trust_managed_policy: bool,
+    },
+    /// Audit user startup items, systemd user units, crontabs, Run keys, scheduled tasks, and shell rc hijacks.
+    AuditPersistence {
+        #[arg(long)]
+        json: bool,
+        /// Accept the current startup/persistence list as the new HMAC-signed baseline after reviewing findings.
+        #[arg(long)]
+        accept_baseline: bool,
+    },
     /// View or update the HMAC-signed remote-control policy (ideal for protecting a parent's PC).
     RmmPolicy {
         #[command(subcommand)]
@@ -223,6 +242,27 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::AuditExtensions {
+            json,
+            accept_baseline,
+            trust_managed_policy,
+        } => match handle_audit_extensions(json, accept_baseline, trust_managed_policy) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("audit-extensions error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::AuditPersistence {
+            json,
+            accept_baseline,
+        } => match handle_audit_persistence(json, accept_baseline) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("audit-persistence error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::RmmPolicy { action } => match handle_rmm_policy_cmd(action) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -237,6 +277,124 @@ fn hearth_config_dir() -> Result<PathBuf, String> {
     directories::ProjectDirs::from("tools", "tirion", "hearth")
         .map(|d| d.config_dir().to_path_buf())
         .ok_or_else(|| "cannot resolve Hearth config dir".to_string())
+}
+
+fn handle_audit_extensions(
+    json: bool,
+    accept_baseline: bool,
+    trust_managed_policy: bool,
+) -> Result<(), String> {
+    let cfg_dir = hearth_config_dir()?;
+    let key_path = cfg_dir.join("selfdefense.key");
+    let policy_path = cfg_dir.join("policy.json");
+    let baseline_path = cfg_dir.join("extensions-baseline.json");
+    let hmac_key = load_or_create_hmac_key(&key_path)?;
+
+    let mut policy = if policy_path.exists() {
+        load_and_verify_policy(&policy_path, &hmac_key, 0)
+            .map_err(|t| format!("tampered policy file detected: {}", t.plain_summary))?
+    } else {
+        ProtectionPolicy::default()
+    };
+
+    if trust_managed_policy {
+        let dom = hearth_vault::is_machine_domain_joined();
+        if !dom.domain_joined {
+            return Err(format!(
+                "refusing --trust-managed-policy on a non-domain-joined home PC ({}). Hidden organization browser policies on personal computers are a common browser hijack.",
+                dom.evidence
+            ));
+        }
+        policy.seq = policy.seq.saturating_add(1);
+        policy.managed_browser_trusted = true;
+        save_protected_policy(&policy_path, &policy, &hmac_key)?;
+    }
+
+    let report = hearth_vault::run_extension_audit(
+        Some(&baseline_path),
+        Some(&hmac_key),
+        policy.managed_browser_trusted,
+        accept_baseline,
+    );
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+
+    println!("Hearth Sleeper Browser Extension & Policy Audit");
+    println!("===============================================");
+    println!(
+        "Machine mode: {} ({})",
+        if report.domain_status.domain_joined {
+            "Domain-joined / MDM"
+        } else {
+            "Personal Home PC"
+        },
+        report.domain_status.evidence
+    );
+    println!(
+        "Extensions checked: {} | Managed browser policies found: {}",
+        report.extensions_scanned, report.managed_policies_found
+    );
+    if report.baseline_initialized {
+        println!("Saved initial HMAC-protected extension baseline.");
+    }
+    if report.findings.is_empty() {
+        println!("[OK] No sleeper permission jumps, sideloads, or browser policy hijacks found.");
+    } else {
+        println!();
+        for f in &report.findings {
+            println!("[{:?}] {}", f.severity, f.title);
+            println!("  Why: {}", f.plain_summary);
+            println!("  Action: {}", f.action);
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn handle_audit_persistence(json: bool, accept_baseline: bool) -> Result<(), String> {
+    let cfg_dir = hearth_config_dir()?;
+    let key_path = cfg_dir.join("selfdefense.key");
+    let baseline_path = cfg_dir.join("persistence-baseline.json");
+    let hmac_key = load_or_create_hmac_key(&key_path)?;
+
+    let report = hearth_vault::run_persistence_audit(
+        Some(&baseline_path),
+        Some(&hmac_key),
+        accept_baseline,
+    );
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+
+    println!("Hearth Silent Persistence Watchdog");
+    println!("==================================");
+    println!("Startup & scheduled entries checked: {}", report.entries_scanned);
+    if report.baseline_initialized {
+        println!("Saved initial HMAC-protected startup baseline.");
+    }
+    if report.findings.is_empty() {
+        println!("[OK] No suspicious startup items, browser launch hijacks, or unexpected additions found.");
+    } else {
+        println!();
+        for f in &report.findings {
+            println!("[{:?}] {}", f.severity, f.title);
+            println!("  Why: {}", f.plain_summary);
+            println!("  Action: {}", f.action);
+            println!();
+        }
+    }
+    Ok(())
 }
 
 fn handle_rmm_policy_cmd(action: RmmPolicyCommand) -> Result<(), String> {

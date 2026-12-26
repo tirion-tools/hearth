@@ -210,6 +210,46 @@ impl GuardEngine {
         self.last_seen = Some((text_hash, now + DEFAULT_DEDUP_WINDOW));
 
         self.total_inspected = self.total_inspected.saturating_add(1);
+
+        // ConsentFix OS-level clipboard guard: stops victims from pasting secret OAuth
+        // `http://localhost/?code=...` or raw Entra/Google auth codes even without the browser extension.
+        let consent = hearth_intel::inspect_consentfix_paste(bounded, "");
+        if consent.blocked {
+            self.total_quarantined = self.total_quarantined.saturating_add(1);
+            let ttl_secs = self.cfg.quarantine_ttl.as_secs();
+            let replacement = sanitize_notification_text(
+                &format!(
+                    "# [Hearth] Blocked secret account sign-in link (ConsentFix) - restore within {ttl_secs}s if intentional"
+                ),
+                240,
+            );
+            self.last_placeholder = Some(replacement.clone());
+            self.quarantined = Some(QuarantinedEntry {
+                original: bounded.to_string(),
+                expires_at: now + self.cfg.quarantine_ttl,
+                hosts: vec!["oauth-auth-code".to_string()],
+            });
+            let (title, body) = match consent.alert {
+                Some(a) => (
+                    a.title,
+                    sanitize_notification_text(
+                        &format!("{} Clipboard quarantined for {ttl_secs}s.", a.summary),
+                        240,
+                    ),
+                ),
+                None => (
+                    "Hearth blocked a secret account sign-in key".to_string(),
+                    format!("Clipboard quarantined for {ttl_secs}s."),
+                ),
+            };
+            return GuardAction::Quarantine {
+                replacement,
+                title,
+                body,
+                hosts: vec!["oauth-auth-code".to_string()],
+            };
+        }
+
         // Fast-exit giant obviously-benign pure-ASCII prose (> 4 KiB with zero non-ASCII bytes,
         // zero shell/PS operators, and zero URL or launcher keywords) in microseconds instead of
         // running tree-sitter over 64 KiB of plain text.
@@ -614,6 +654,20 @@ mod tests {
                 assert!(hosts.iter().any(|h| h == "drop[.]example"), "{hosts:?}");
             }
             other => panic!("expected Quarantine via POSIX Wasm sandbox, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn os_clipboard_guard_quarantines_consentfix_oauth_code_paste() {
+        let mut engine = GuardEngine::new(GuardConfig::default());
+        let t0 = Instant::now();
+        let oauth_redirect = "http://localhost:8400/?code=0.AXEA_fake_auth_token_payload_1234567890&session_state=abc-123";
+        match engine.on_clipboard_text(oauth_redirect, t0) {
+            GuardAction::Quarantine { title, replacement, .. } => {
+                assert!(title.contains("ConsentFix"), "got title: {title}");
+                assert!(replacement.contains("ConsentFix"));
+            }
+            other => panic!("expected Quarantine for ConsentFix OAuth redirect, got {other:?}"),
         }
     }
 }

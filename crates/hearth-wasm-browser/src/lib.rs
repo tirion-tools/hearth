@@ -11,8 +11,9 @@ use hearth_intel::{
     Blocklist, CardLeakEncoding, CheckoutAssessment, CheckoutVerdict, LinkLists, LookalikeEngine,
     PaymentAllowlist, PlainAlert, assess_card_reader_script, assess_checkout_destination,
     assess_navigation_url, assess_webrtc_checkout, default_brand_engine, default_link_lists,
-    embedded_psl, inspect_checkout_script, inspect_clipboard_text, inspect_fake_captcha_dom,
-    is_blockchain_skimmer_rpc, is_high_entropy_ciphertext_blob, luhn_valid, payload_contains_card,
+    embedded_psl, inspect_aitm_login_page, inspect_checkout_script, inspect_clipboard_text,
+    inspect_fake_captcha_dom, is_blockchain_skimmer_rpc, is_high_entropy_ciphertext_blob,
+    luhn_valid, payload_contains_card,
 };
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +420,39 @@ pub unsafe extern "C" fn hearth_assess_navigation(ptr: *const u8, len: usize) ->
         );
         st.write_json(&report)
     })
+}
+
+#[derive(Deserialize)]
+struct AitmLoginInput {
+    page_url: String,
+    #[serde(default)]
+    page_title: String,
+    #[serde(default)]
+    visible_text: String,
+    #[serde(default)]
+    has_password_input: bool,
+    #[serde(default)]
+    has_otp_or_mfa_prompt: bool,
+}
+
+/// Detect AiTM reverse-proxy login clones (Evilginx / Tycoon2FA) on unofficial domains.
+///
+/// # Safety
+/// `ptr..ptr+len` must be valid readable UTF-8 JSON inside Wasm memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hearth_inspect_aitm_login(ptr: *const u8, len: usize) -> usize {
+    let raw = unsafe { read_utf8(ptr, len) };
+    let Ok(input) = serde_json::from_str::<AitmLoginInput>(raw) else {
+        return STATE.with(|s| s.borrow_mut().write_json(&serde_json::json!({ "blocked": false })));
+    };
+    let report = inspect_aitm_login_page(
+        &input.page_url,
+        &input.page_title,
+        &input.visible_text,
+        input.has_password_input,
+        input.has_otp_or_mfa_prompt,
+    );
+    STATE.with(|s| s.borrow_mut().write_json(&report))
 }
 
 unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> &'a str {

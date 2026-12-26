@@ -20,7 +20,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use hearth_intel::{AdvisoryUrgency, RadarFinding};
 use hearth_radar::{RadarScanOptions, feed, run_scan};
-use hearth_vault::{ExposureLevel, RecoveryStep, VaultAlert, discover_real_vault_paths};
+use hearth_vault::{
+    ExposureLevel, ExtensionAuditFinding, PersistenceFinding, RecoveryStep, VaultAlert,
+    discover_real_vault_paths,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -51,6 +54,10 @@ pub struct DashboardSnapshot {
     pub pillars: Vec<PillarRow>,
     pub radar_findings: Vec<RadarFinding>,
     pub recent_vault_alerts: Vec<VaultAlert>,
+    #[serde(default)]
+    pub extension_findings: Vec<ExtensionAuditFinding>,
+    #[serde(default)]
+    pub persistence_findings: Vec<PersistenceFinding>,
     pub recovery_playbook: Vec<RecoveryStep>,
     pub devices_checked: usize,
     pub real_vaults_guarded: usize,
@@ -102,6 +109,7 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
     // 3. Pillar 3: Password & Cookie Vault (`hearth-vault`)
     let real_vaults = discover_real_vault_paths();
     let recent_vault_alerts = load_recent_vault_alerts(cfg_dir.as_deref());
+    let (extension_findings, persistence_findings) = run_local_disk_audits(cfg_dir.as_deref());
     let real_vault_touched = recent_vault_alerts
         .iter()
         .any(|a| a.exposure == ExposureLevel::RealVaultTouched);
@@ -111,31 +119,42 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
         Vec::new()
     };
 
-    let p3 = if real_vault_touched {
+    let has_critical_disk_audit = extension_findings
+        .iter()
+        .any(|f| f.severity == hearth_vault::IncidentSeverity::Critical)
+        || persistence_findings
+            .iter()
+            .any(|f| f.severity == hearth_vault::IncidentSeverity::Critical);
+    let has_any_disk_audit = !extension_findings.is_empty() || !persistence_findings.is_empty();
+
+    let p3 = if real_vault_touched || has_critical_disk_audit {
         PillarRow {
             id: "vault".to_string(),
-            name: "Password & Cookie Vault".to_string(),
+            name: "Vault, Extensions & Startup".to_string(),
             color: PillarColor::Red,
             status_label: "Action needed".to_string(),
-            plain_summary:
-                "An unrecognized program opened a browser login store — follow the recovery steps below".to_string(),
+            plain_summary: if real_vault_touched {
+                "An unrecognized program opened a browser login store. Follow the recovery steps below.".to_string()
+            } else {
+                "Found a suspicious browser extension, policy hijack, or startup item.".to_string()
+            },
         }
-    } else if !recent_vault_alerts.is_empty() {
+    } else if !recent_vault_alerts.is_empty() || has_any_disk_audit {
         PillarRow {
             id: "vault".to_string(),
-            name: "Password & Cookie Vault".to_string(),
+            name: "Vault, Extensions & Startup".to_string(),
             color: PillarColor::Yellow,
-            status_label: "Blocked attempt".to_string(),
-            plain_summary: "Hearth caught suspicious activity on a decoy tripwire".to_string(),
+            status_label: "Needs review".to_string(),
+            plain_summary: "Hearth noticed a new startup item or vault event to review.".to_string(),
         }
     } else {
         PillarRow {
             id: "vault".to_string(),
-            name: "Password & Cookie Vault".to_string(),
+            name: "Vault, Extensions & Startup".to_string(),
             color: PillarColor::Green,
             status_label: "On".to_string(),
             plain_summary: format!(
-                "Guarding {} browser/key store(s) against password stealers",
+                "Guarding {} login store(s), browser extensions, and startup entries",
                 real_vaults.len()
             ),
         }
@@ -210,11 +229,44 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
         pillars,
         radar_findings,
         recent_vault_alerts,
+        extension_findings,
+        persistence_findings,
         recovery_playbook,
         devices_checked,
         real_vaults_guarded: real_vaults.len(),
         tamper_lock_active: true,
     }
+}
+
+fn run_local_disk_audits(
+    cfg_dir: Option<&std::path::Path>,
+) -> (Vec<ExtensionAuditFinding>, Vec<PersistenceFinding>) {
+    let Some(dir) = cfg_dir else {
+        let ext = hearth_vault::run_extension_audit(None, None, false, false);
+        let pers = hearth_vault::run_persistence_audit(None, None, false);
+        return (ext.findings, pers.findings);
+    };
+    let key_path = dir.join("selfdefense.key");
+    let hmac_key = hearth_selfdefense::integrity::load_or_create_hmac_key(&key_path).ok();
+    let policy_path = dir.join("policy.json");
+    let managed_trusted = hmac_key
+        .as_ref()
+        .and_then(|k| {
+            hearth_selfdefense::integrity::load_and_verify_policy(&policy_path, k, 0)
+                .ok()
+                .map(|p| p.managed_browser_trusted)
+        })
+        .unwrap_or(false);
+    let ext_base = dir.join("extensions-baseline.json");
+    let pers_base = dir.join("persistence-baseline.json");
+    let ext = hearth_vault::run_extension_audit(
+        Some(&ext_base),
+        hmac_key.as_ref(),
+        managed_trusted,
+        false,
+    );
+    let pers = hearth_vault::run_persistence_audit(Some(&pers_base), hmac_key.as_ref(), false);
+    (ext.findings, pers.findings)
 }
 
 fn load_recent_vault_alerts(cfg_dir: Option<&std::path::Path>) -> Vec<VaultAlert> {

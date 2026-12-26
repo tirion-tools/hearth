@@ -65,6 +65,9 @@ pub struct ProtectionPolicy {
     pub rmm_allowed_tools: Vec<String>,
     #[serde(default)]
     pub family_helper_note: Option<String>,
+    /// Strictly domain-joined/MDM-only acknowledgment for corporate-managed browser policies.
+    #[serde(default)]
+    pub managed_browser_trusted: bool,
 }
 
 impl Default for ProtectionPolicy {
@@ -79,6 +82,7 @@ impl Default for ProtectionPolicy {
             rmm_policy: RmmPolicyMode::Warn,
             rmm_allowed_tools: Vec::new(),
             family_helper_note: None,
+            managed_browser_trusted: false,
         }
     }
 }
@@ -123,10 +127,25 @@ pub fn save_protected_policy(
     policy: &ProtectionPolicy,
     hmac_key: &[u8; 32],
 ) -> Result<(), String> {
-    if let Some(parent) = policy_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create policy dir: {e}"))?;
+    save_signed_json(policy_path, policy, hmac_key)
+}
+
+/// Save any JSON-serializable state wrapped in an HMAC-SHA256 envelope (`0600` perms).
+/// Refuses to overwrite symlinks to prevent symlink-redirect tampering.
+pub fn save_signed_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    hmac_key: &[u8; 32],
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", path.display()));
+        }
     }
-    let payload_json = serde_json::to_string(policy).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+    }
+    let payload_json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
     let tag = hmac::sign(&key, payload_json.as_bytes());
     let env = SignedPolicyEnvelope {
@@ -134,10 +153,71 @@ pub fn save_protected_policy(
         hmac_b64: base64::engine::general_purpose::STANDARD.encode(tag.as_ref()),
     };
     let out = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
-    fs::write(policy_path, format!("{out}\n"))
-        .map_err(|e| format!("write policy {}: {e}", policy_path.display()))?;
-    set_private_perms(policy_path);
+    fs::write(path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    set_private_perms(path);
     Ok(())
+}
+
+/// Load and cryptographically verify any HMAC-SHA256 signed JSON envelope on disk.
+/// Rejects symlinks, oversized files (> 2 MiB), corrupted JSON, and invalid HMAC tags.
+pub fn load_and_verify_signed_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    hmac_key: &[u8; 32],
+) -> Result<T, TamperAlert> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state file missing or unreadable ({}): {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state file replaced with symlink: {}", path.display()),
+        ));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state file exceeds size cap: {}", path.display()),
+        ));
+    }
+    let raw = fs::read_to_string(path).map_err(|e| {
+        TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state file unreadable ({}): {e}", path.display()),
+        )
+    })?;
+    let env: SignedPolicyEnvelope = serde_json::from_str(&raw).map_err(|e| {
+        TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state envelope corrupted: {e}"),
+        )
+    })?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(env.hmac_b64.trim())
+        .map_err(|_| {
+            TamperAlert::new(
+                TamperKind::ConfigTampered,
+                "signed state HMAC base64 corrupted",
+            )
+        })?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_key);
+    hmac::verify(&key, env.payload_json.as_bytes(), &sig_bytes).map_err(|_| {
+        TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!(
+                "HMAC verification failed on {} (possible malware tampering)",
+                path.display()
+            ),
+        )
+    })?;
+    serde_json::from_str(&env.payload_json).map_err(|e| {
+        TamperAlert::new(
+            TamperKind::ConfigTampered,
+            format!("signed state payload JSON corrupted: {e}"),
+        )
+    })
 }
 
 /// Load and cryptographically verify `policy_path` against `hmac_key` and `min_seq`.

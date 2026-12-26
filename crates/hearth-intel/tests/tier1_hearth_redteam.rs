@@ -93,3 +93,56 @@ fn detects_lolrmm_scam_tools_and_respects_user_allowlist() {
         assert!(assess_rmm_process(safe, None, &[]).is_none(), "false positive: {safe}");
     }
 }
+
+#[test]
+fn blocks_hearth_brand_impersonation_scareware_and_aitm_reverse_proxy_clones() {
+    use hearth_intel::{inspect_aitm_login_page, inspect_scareware_page};
+
+    // 1. Fake "Tirion Hearth" tech-support scam page spoofing Hearth itself
+    let fake_hearth = inspect_scareware_page(
+        "https://hearth-fix-alert.example/scan",
+        "Tirion Hearth Security Alert: Your computer is infected! Call Support Immediately 1-888-555-0199. Do not restart.",
+        true,
+        false,
+        false,
+    );
+    assert!(fake_hearth.blocked, "must catch fake Hearth brand scareware");
+    assert!(
+        fake_hearth
+            .alert
+            .as_ref()
+            .unwrap()
+            .summary
+            .contains("Real Hearth alerts never show a phone number")
+    );
+
+    // 2. Evilginx / Tycoon2FA AiTM reverse-proxy Microsoft login clone on unofficial domain
+    let aitm_ms = inspect_aitm_login_page(
+        "https://login-office-verify.example/oauth2/signin",
+        "Sign in to your account",
+        "Microsoft account Sign in to your account. Approve sign in request in Open your Microsoft Authenticator app.",
+        true,
+        true,
+    );
+    assert!(aitm_ms.blocked, "must block Evilginx Microsoft login clone");
+    assert_eq!(aitm_ms.impersonated_provider.as_deref(), Some("Microsoft"));
+
+    // 3. Official Microsoft & Google sign-in pages stay completely quiet
+    let real_ms = inspect_aitm_login_page(
+        "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "Sign in to your account",
+        "Microsoft account Sign in to your account. Open your Microsoft Authenticator app.",
+        true,
+        true,
+    );
+    assert!(!real_ms.blocked, "must never block real login.microsoftonline.com");
+
+    let real_google = inspect_aitm_login_page(
+        "https://accounts.google.com/v3/signin",
+        "Sign in - Google Accounts",
+        "Use your Google Account. 2-Step Verification.",
+        true,
+        true,
+    );
+    assert!(!real_google.blocked, "must never block real accounts.google.com");
+}

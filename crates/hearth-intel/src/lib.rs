@@ -35,10 +35,10 @@ pub use blocklist::{
     Blocklist, BlocklistBuilder, BlocklistError, BlocklistHit, Category, SIGNATURE_DOMAIN,
 };
 pub use clickfix::{
-    CardLeakEncoding, ClipboardAssessment, ClipboardVerdict, ConsentFixAssessment,
-    ScarewareAssessment, ScriptAssessment, inspect_checkout_script, inspect_clipboard_text,
-    inspect_consentfix_paste, inspect_fake_captcha_dom, inspect_scareware_page,
-    is_high_entropy_ciphertext_blob, luhn_valid, payload_contains_card,
+    AitmAssessment, CardLeakEncoding, ClipboardAssessment, ClipboardVerdict, ConsentFixAssessment,
+    ScarewareAssessment, ScriptAssessment, inspect_aitm_login_page, inspect_checkout_script,
+    inspect_clipboard_text, inspect_consentfix_paste, inspect_fake_captcha_dom,
+    inspect_scareware_page, is_high_entropy_ciphertext_blob, luhn_valid, payload_contains_card,
 };
 pub use reputation::{
     CardReaderAssessment, CheckoutAssessment, CheckoutVerdict, NavigationAssessment,

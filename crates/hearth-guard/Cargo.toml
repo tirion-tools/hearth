@@ -17,6 +17,7 @@ posix-sandbox = ["dep:minuki-sandbox"]
 [dependencies]
 libminuki = { git = "https://github.com/tirion-tools/minuki.git", tag = "v0.5.0", default-features = false }
 minuki-sandbox = { git = "https://github.com/tirion-tools/minuki.git", tag = "v0.5.0", default-features = false, features = ["posix"], optional = true }
+hearth-intel = { path = "../hearth-intel" }
 hearth-selfdefense = { path = "../hearth-selfdefense" }
 clap = { workspace = true }
 

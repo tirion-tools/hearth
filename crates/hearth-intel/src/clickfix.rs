@@ -791,6 +791,10 @@ pub fn inspect_scareware_page(
         "mcafee security alert",
         "norton security alert",
         "geek squad",
+        "tirion hearth",
+        "hearth security",
+        "hearth support",
+        "tirion support",
     ]
     .iter()
     .any(|m| lower.contains(m));
@@ -844,7 +848,7 @@ pub fn inspect_scareware_page(
     let alert = if blocked {
         Some(PlainAlert {
             title: "Fake virus alarm stopped".to_string(),
-            summary: "Your computer is NOT infected. This website tried to lock your screen and scare you into calling a fake tech-support scammer.".to_string(),
+            summary: "Your computer is NOT infected. This website tried to lock your screen and scare you into calling a fake tech-support scammer. Real Hearth alerts never show a phone number or ask for remote access.".to_string(),
             action: "Do NOT call any phone number shown on this page or install remote-control apps. You can safely close this tab.".to_string(),
             technical_detail: format!("scareware_signals={}", reasons.join(",")),
         })
@@ -953,6 +957,172 @@ pub fn inspect_consentfix_paste(pasted_text: &str, target_page_url: &str) -> Con
         blocked,
         reasons,
         alert,
+    }
+}
+
+/// Assessment result for Adversary-in-the-Middle (AiTM) reverse-proxy login clones
+/// (such as Evilginx / Tycoon2FA phishing pages mimicking Microsoft, Google, Apple, Okta, or PayPal).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AitmAssessment {
+    pub blocked: bool,
+    pub impersonated_provider: Option<String>,
+    pub reasons: Vec<String>,
+    pub alert: Option<PlainAlert>,
+}
+
+/// Detect AiTM reverse-proxy login clones hosting major identity-provider sign-in or MFA prompts
+/// on an unofficial domain (verified strictly via eTLD+1 Public Suffix List, never substring checks).
+pub fn inspect_aitm_login_page(
+    page_url: &str,
+    page_title: &str,
+    visible_text: &str,
+    has_password_input: bool,
+    has_otp_or_mfa_prompt: bool,
+) -> AitmAssessment {
+    if !has_password_input && !has_otp_or_mfa_prompt {
+        return AitmAssessment {
+            blocked: false,
+            impersonated_provider: None,
+            reasons: Vec::new(),
+            alert: None,
+        };
+    }
+
+    let Some(host) = extract_url_host_lower(page_url) else {
+        return AitmAssessment {
+            blocked: false,
+            impersonated_provider: None,
+            reasons: Vec::new(),
+            alert: None,
+        };
+    };
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        return AitmAssessment {
+            blocked: false,
+            impersonated_provider: None,
+            reasons: Vec::new(),
+            alert: None,
+        };
+    }
+
+    let reg_domain = crate::embedded_psl().registrable(&host);
+
+    let combined = format!(
+        "{}\n{}",
+        truncate_utf8(page_title, 512),
+        truncate_utf8(visible_text, 12 * 1024)
+    )
+    .to_ascii_lowercase();
+
+    struct ProviderRule {
+        name: &'static str,
+        official_domains: &'static [&'static str],
+        cues: &'static [&'static str],
+    }
+
+    const PROVIDERS: &[ProviderRule] = &[
+        ProviderRule {
+            name: "Microsoft",
+            official_domains: &[
+                "microsoft.com",
+                "microsoftonline.com",
+                "live.com",
+                "office.com",
+                "office365.com",
+                "msftauth.net",
+                "sharepoint.com",
+            ],
+            cues: &[
+                "sign in to your account",
+                "microsoft account",
+                "approve sign in request",
+                "open your microsoft authenticator",
+                "stay signed in?",
+                "can't access your account?",
+            ],
+        },
+        ProviderRule {
+            name: "Google",
+            official_domains: &["google.com", "gmail.com", "youtube.com"],
+            cues: &[
+                "sign in with google",
+                "use your google account",
+                "google workspace",
+                "2-step verification",
+                "get a verification code from the google authenticator",
+            ],
+        },
+        ProviderRule {
+            name: "Apple",
+            official_domains: &["apple.com", "icloud.com"],
+            cues: &[
+                "sign in with your apple id",
+                "sign in with apple account",
+                "manage your apple account",
+                "icloud sign in",
+            ],
+        },
+        ProviderRule {
+            name: "PayPal",
+            official_domains: &["paypal.com", "venmo.com"],
+            cues: &[
+                "log in to your paypal account",
+                "paypal security check",
+                "verify your paypal",
+            ],
+        },
+        ProviderRule {
+            name: "Okta",
+            official_domains: &["okta.com", "oktapreview.com", "okta-emea.com"],
+            cues: &["okta verify", "sign in with okta", "powered by okta"],
+        },
+    ];
+
+    for p in PROVIDERS {
+        let on_official = p.official_domains.iter().any(|d| reg_domain == *d);
+        if on_official {
+            continue;
+        }
+        let cue_hits: Vec<&str> = p.cues.iter().copied().filter(|c| combined.contains(*c)).collect();
+        // Require either 2 distinct provider sign-in cues, OR 1 provider cue paired with an MFA/OTP prompt
+        let strong_clone =
+            cue_hits.len() >= 2 || (!cue_hits.is_empty() && has_otp_or_mfa_prompt);
+        if strong_clone {
+            let mut reasons = vec![format!("impersonates_{}", p.name.to_ascii_lowercase())];
+            if has_password_input {
+                reasons.push("password_input_on_unofficial_domain".to_string());
+            }
+            if has_otp_or_mfa_prompt {
+                reasons.push("mfa_code_prompt_on_unofficial_domain".to_string());
+            }
+            return AitmAssessment {
+                blocked: true,
+                impersonated_provider: Some(p.name.to_string()),
+                reasons: reasons.clone(),
+                alert: Some(PlainAlert {
+                    title: format!("Fake {} sign-in page blocked", p.name),
+                    summary: format!(
+                        "This page looks like a {} login screen, but it is hosted on \"{reg_domain}\", not an official {} site. Entering your password or two-factor code here would hand your account to an attacker.",
+                        p.name, p.name
+                    ),
+                    action: "Do not type your password or verification code. Close this tab and open the official website directly from your bookmarks.".to_string(),
+                    technical_detail: format!(
+                        "aitm_provider={} host={} reg_domain={} signals={}",
+                        p.name,
+                        host,
+                        reg_domain,
+                        reasons.join(",")
+                    ),
+                }),
+            };
+        }
+    }
+
+    AitmAssessment {
+        blocked: false,
+        impersonated_provider: None,
+        reasons: Vec::new(),
+        alert: None,
     }
 }
 

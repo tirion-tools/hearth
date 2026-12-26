@@ -19,6 +19,8 @@ pub mod canary;
 pub mod contain;
 pub mod correlate;
 pub mod egress;
+pub mod extensions;
+pub mod persistence;
 pub mod vault_paths;
 
 pub use allowlist::{OriginRisk, ProcessClass, ProcessIdentity, classify_process, is_anti_brick_protected};
@@ -36,4 +38,15 @@ pub use correlate::{
     VaultEventKind, VaultRuleId, build_recovery_playbook,
 };
 pub use egress::{OutboundConnection, list_outbound_connections};
+pub use extensions::{
+    DomainJoinStatus, ExtensionAuditFinding, ExtensionAuditReport, ExtensionBaseline,
+    ExtensionFindingKind, InstalledExtensionRecord, ManagedPolicyEntry,
+    discover_installed_extensions, discover_managed_browser_policies,
+    evaluate_extensions_and_policies, is_machine_domain_joined, run_extension_audit,
+};
+pub use persistence::{
+    PersistenceAuditReport, PersistenceBaseline, PersistenceEntry, PersistenceFinding,
+    PersistenceFindingKind, discover_persistence_entries, evaluate_persistence_entries,
+    inspect_persistence_command, run_persistence_audit,
+};
 pub use vault_paths::{VaultTarget, VaultTargetKind, discover_real_vault_paths};
