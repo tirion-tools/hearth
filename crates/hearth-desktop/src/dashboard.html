@@ -141,7 +141,14 @@
       <button id="rescanBtn">Check Home &amp; Updates Now</button>
     </div>
 
+    <div id="sharingBanner" class="card" style="display:none;border-color:rgba(212,168,87,0.5);background:#132338;"></div>
+
     <div id="pillars" class="grid"></div>
+
+    <div id="familyWrap" style="display:none;">
+      <div class="section-title">Family Status (Read-Only · End-to-End Encrypted)</div>
+      <div id="familyList" class="grid"></div>
+    </div>
 
     <div id="recoveryWrap" style="display:none;">
       <div class="section-title">Account Safety Recovery Checklist</div>
@@ -175,6 +182,17 @@
       document.getElementById("subtitle").textContent =
         `100% local · Guarding ${data.real_vaults_guarded} login/key store(s) · Tamper lock ${data.tamper_lock_active ? "On" : "Off"}`;
 
+      const shareEl = document.getElementById("sharingBanner");
+      if (data.family_sharing && data.family_sharing.active) {
+        shareEl.style.display = "block";
+        shareEl.innerHTML = `
+          <strong>Sharing read-only status with ${esc(data.family_sharing.helper_name)}</strong>
+          <p style="margin:4px 0 0;color:#cbd5e1;">Device name: <strong>${esc(data.family_sharing.device_name)}</strong> · ${esc(data.family_sharing.transport_label)}. Only overall protection status and short alert titles are shared; websites, passwords, and clipboard contents never leave this computer.</p>
+        `;
+      } else {
+        shareEl.style.display = "none";
+      }
+
       const pEl = document.getElementById("pillars");
       pEl.innerHTML = (data.pillars || []).map(p => `
         <div class="row">
@@ -185,6 +203,39 @@
           <span class="pill ${esc(p.color)}">${esc(p.status_label)}</span>
         </div>
       `).join("");
+
+      const famWrap = document.getElementById("familyWrap");
+      const famList = document.getElementById("familyList");
+      if (data.family_members && data.family_members.length > 0) {
+        famWrap.style.display = "block";
+        famList.innerHTML = data.family_members.map(m => {
+          const metaParts = [m.age_label];
+          if (m.os_family) metaParts.push(m.os_family);
+          if (m.hearth_version) metaParts.push("v" + m.hearth_version);
+          if (m.guardian_locked) metaParts.push("Guardian Lock On");
+          const alertsHtml = (m.alerts && m.alerts.length > 0)
+            ? `<ul style="margin:8px 0 0 18px;padding:0;font-size:13px;color:#e2e8f0;">${m.alerts.map(a => `<li>${a.urgent ? "<strong>Urgent:</strong> " : ""}${esc(a.title)}</li>`).join("")}</ul>`
+            : "";
+          return `
+            <div class="card ${m.status_color === "red" ? "urgent" : ""}" style="margin-bottom:0;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                <div style="display:flex;align-items:center;gap:12px;">
+                  <div class="dot ${esc(m.status_color)}" style="width:20px;height:20px;"></div>
+                  <div>
+                    <div class="row-title">${esc(m.device_name)}</div>
+                    <div class="row-desc">${esc(metaParts.join(" · "))}</div>
+                  </div>
+                </div>
+                <span class="pill ${esc(m.status_color)}">${esc(m.status_label)}</span>
+              </div>
+              <p style="margin:10px 0 0;">${esc(m.headline)}</p>
+              ${alertsHtml}
+            </div>
+          `;
+        }).join("");
+      } else {
+        famWrap.style.display = "none";
+      }
 
       const recWrap = document.getElementById("recoveryWrap");
       const recList = document.getElementById("recoveryList");

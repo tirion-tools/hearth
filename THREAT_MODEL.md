@@ -79,6 +79,15 @@ As Hearth gains adoption, attackers will target both Hearth's code and Hearth's 
 - **Controls:**
   - `hearth-vault` cross-monitors Hearth Browser Shield against the HMAC-signed extension baseline: detects silent removal or same-version manifest modification (`HearthShieldRemovedOrModified`), detects `ExtensionInstallBlocklist` policies targeting Hearth (`HearthShieldBlocklistedByPolicy`), and flags any extension claiming the Tirion Hearth brand while requesting high-risk permissions real Hearth never uses (`HearthImpostorExtension`).
 
+### E. Read-Only End-to-End Encrypted Family Status
+- **Threat:** A compromised relay server tries to read family alerts, replay an old "green" status beacon to hide an active compromise, or abuse the Family feature for remote control; or a phone scammer coaches a parent into disabling Family Status sharing.
+- **Controls:**
+  - **Zero-knowledge encryption:** Every beacon is encrypted with `AES-256-GCM` using a key derived from the per-device 256-bit Circle Key, fresh 96-bit CSPRNG nonce, and AAD bound to `(mailbox_id, device_id, schema_version)`. Even the relay mailbox ID is an anonymous HMAC-SHA256 hash.
+  - **Structural privacy sanitizer:** URLs, file paths, email addresses, and raw IPv4 addresses are stripped from alert titles before encryption; browsing history, clipboard contents, and credentials are never included.
+  - **Strictly read-only:** Zero remote control or remote policy modification endpoints exist in the Family protocol.
+  - **Anti-replay & offline detection:** Monotonic `seq` rejects replayed older beacons; staleness checks flag devices that stop checking in after the configured window (default 24 hours).
+  - **Guardian Lock protection:** When Guardian Lock is active, `hearth-desktop family stop-sharing` requires the off-disk Guardian passphrase.
+
 ## 4. Supply Chain & Update Integrity
 
 - Advisory feeds (`hearth-advisories-v1.json`) and blocklists are strictly verified with RFC 8032 Ed25519 domain-separated signatures against Hearth's pinned public key, plus monotonic timestamp anti-rollback checks.

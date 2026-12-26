@@ -18,3 +18,5 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 subtle = "2"
+ureq = { workspace = true }
+url = { workspace = true }

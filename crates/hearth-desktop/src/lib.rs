@@ -12,6 +12,8 @@
 //!   (immune to DNS rebinding and cross-site localhost requests).
 //! - Serves strict `Content-Security-Policy` (`default-src 'none'`, `frame-ancestors 'none'`).
 
+pub mod family;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -62,6 +64,10 @@ pub struct DashboardSnapshot {
     pub devices_checked: usize,
     pub real_vaults_guarded: usize,
     pub tamper_lock_active: bool,
+    #[serde(default)]
+    pub family_sharing: Option<family::FamilySharingNotice>,
+    #[serde(default)]
+    pub family_members: Vec<family::FamilyMemberView>,
 }
 
 /// Collect a unified plain-English snapshot across all four Tirion Hearth pillars.
@@ -223,6 +229,8 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
         PillarColor::Red => "Important security action needed".to_string(),
     };
 
+    let (family_sharing, family_members) = load_family_dashboard_state(cfg_dir.as_deref());
+
     DashboardSnapshot {
         overall_color,
         overall_headline,
@@ -235,7 +243,75 @@ pub fn collect_snapshot(run_network_radar: bool) -> DashboardSnapshot {
         devices_checked,
         real_vaults_guarded: real_vaults.len(),
         tamper_lock_active: true,
+        family_sharing,
+        family_members,
     }
+}
+
+/// If this device has opted into Family Status sharing, encrypt and publish a sanitized beacon.
+pub fn publish_family_status_if_configured(snapshot: &DashboardSnapshot) -> Result<bool, String> {
+    let Some(dir) = directories::ProjectDirs::from("tools", "tirion", "hearth")
+        .map(|d| d.config_dir().to_path_buf())
+    else {
+        return Ok(false);
+    };
+    let key_path = dir.join("selfdefense.key");
+    let hmac_key = hearth_selfdefense::integrity::load_or_create_hmac_key(&key_path)?;
+    let mut fcfg = family::load_family_config(&dir, &hmac_key)?;
+    let Some(share) = fcfg.sharing.as_mut() else {
+        return Ok(false);
+    };
+    let policy_path = dir.join("policy.json");
+    let guardian_locked = hearth_selfdefense::integrity::load_and_verify_policy(&policy_path, &hmac_key, 0)
+        .map(|p| p.guardian_locked)
+        .unwrap_or(false);
+    let now = family::now_unix_secs();
+    let beacon = family::build_beacon_from_snapshot(share, snapshot, guardian_locked, now);
+    let env = family::encrypt_beacon(&beacon, &share.circle_key_b64)?;
+    family::push_envelope(&share.transport, &env)?;
+    share.next_seq = share.next_seq.saturating_add(1);
+    share.last_published_unix_secs = Some(now);
+    family::save_family_config(&dir, &fcfg, &hmac_key)?;
+    Ok(true)
+}
+
+fn load_family_dashboard_state(
+    cfg_dir: Option<&std::path::Path>,
+) -> (Option<family::FamilySharingNotice>, Vec<family::FamilyMemberView>) {
+    let Some(dir) = cfg_dir else {
+        return (None, Vec::new());
+    };
+    if !family::family_config_path(dir).exists() {
+        return (None, Vec::new());
+    }
+    let key_path = dir.join("selfdefense.key");
+    let Ok(hmac_key) = hearth_selfdefense::integrity::load_or_create_hmac_key(&key_path) else {
+        return (None, Vec::new());
+    };
+    let Ok(mut fcfg) = family::load_family_config(dir, &hmac_key) else {
+        return (None, Vec::new());
+    };
+    let notice = fcfg.sharing.as_ref().map(|s| family::FamilySharingNotice {
+        active: true,
+        device_name: s.device_name.clone(),
+        helper_name: s.helper_name.clone(),
+        transport_label: family::transport_label(&s.transport),
+        last_published_unix_secs: s.last_published_unix_secs,
+    });
+    let now = family::now_unix_secs();
+    let mut seq_changed = false;
+    let mut views = Vec::new();
+    for m in &mut fcfg.watched_members {
+        let before = m.last_seen_seq;
+        views.push(family::evaluate_member_view(m, now));
+        if m.last_seen_seq != before {
+            seq_changed = true;
+        }
+    }
+    if seq_changed {
+        let _ = family::save_family_config(dir, &fcfg, &hmac_key);
+    }
+    (notice, views)
 }
 
 fn run_local_disk_audits(
@@ -474,6 +550,7 @@ fn handle_client(
 
     if method == "POST" && path == "/api/rescan" {
         let refreshed = collect_snapshot(true);
+        let _ = publish_family_status_if_configured(&refreshed);
         let body = serde_json::to_vec(&refreshed).unwrap_or_else(|_| b"{}".to_vec());
         write_response(stream, "200 OK", "application/json", &body);
         return true;
