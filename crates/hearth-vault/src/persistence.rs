@@ -13,6 +13,7 @@ use std::fs;
 use std::path::Path;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "linux", windows))]
 use std::process::Command;
 
 use hearth_selfdefense::integrity::{load_and_verify_signed_json, save_signed_json};

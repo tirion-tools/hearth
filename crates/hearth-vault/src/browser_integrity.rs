@@ -9,6 +9,7 @@
 //!   3. Injecting or DLL-sideloading an untrusted `.dll` / `.so` from `Temp`, `Downloads`,
 //!      `/tmp`, `/dev/shm`, or a deleted memfd directly into a live browser process.
 
+#[cfg(any(target_os = "linux", windows))]
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
