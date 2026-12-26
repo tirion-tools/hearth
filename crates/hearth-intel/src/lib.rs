@@ -11,6 +11,7 @@
 pub mod advisory;
 pub mod blocklist;
 pub mod clickfix;
+pub mod openwrt;
 pub mod reputation;
 pub mod rmm;
 
@@ -26,6 +27,7 @@ pub use advisory::{
     AdvisoryUrgency, DeviceFingerprint, InstalledSoftware, ObservedService, RadarFinding,
     UpnpPortForward, builtin_baseline_feed, evaluate_devices,
 };
+pub use openwrt::{OPENWRT_QUICK_START_URL, OpenWrtUpgradeGuide, lookup_openwrt_upgrade};
 pub use blocklist::{
     Blocklist, BlocklistBuilder, BlocklistError, BlocklistHit, Category, SIGNATURE_DOMAIN,
 };

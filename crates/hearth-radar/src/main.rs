@@ -185,7 +185,18 @@ fn print_plain_report(report: &hearth_radar::RadarReport, verbose: bool) {
             for (i, step) in f.steps.iter().enumerate() {
                 println!("  {}. {step}", i + 1);
             }
-            if let Some(work) = &f.unpatchable_workaround {
+            if let Some(owrt) = &f.openwrt_upgrade {
+                println!(
+                    "  OpenWrt Upgrade Available ({}):",
+                    owrt.matched_device
+                );
+                println!("    Firmware download: {}", owrt.firmware_selector_url);
+                println!("    Model how-to guide: {}", owrt.device_howto_url);
+                println!("    Beginner flashing guide: {}", owrt.quick_start_url);
+                for (i, step) in owrt.flash_steps.iter().enumerate() {
+                    println!("    How-to {}: {step}", i + 1);
+                }
+            } else if let Some(work) = &f.unpatchable_workaround {
                 println!("  If no update exists: {work}");
             }
             if verbose {

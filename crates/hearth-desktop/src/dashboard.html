@@ -214,9 +214,36 @@
           title: `${f.title} (${f.device_label})`,
           summary: f.plain_summary,
           steps: f.steps || [],
+          openwrt: f.openwrt_upgrade || null,
           detail: f.technical_detail,
         })),
       ];
+      function safeOpenWrtUrl(u) {
+        if (typeof u !== "string") return null;
+        if (u.startsWith("https://firmware-selector.openwrt.org/") || u.startsWith("https://openwrt.org/")) {
+          return u;
+        }
+        return null;
+      }
+      function renderOpenWrt(ow) {
+        if (!ow) return "";
+        const fw = safeOpenWrtUrl(ow.firmware_selector_url);
+        const howto = safeOpenWrtUrl(ow.device_howto_url);
+        const quick = safeOpenWrtUrl(ow.quick_start_url);
+        if (!fw || !howto) return "";
+        const stepsHtml = (ow.flash_steps || []).map(s => `<li>${esc(s)}</li>`).join("");
+        return `
+          <div style="margin-top:10px;padding:10px 12px;border:1px solid #d4a857;border-radius:8px;background:#fffbf2">
+            <strong>OpenWrt firmware available for ${esc(ow.matched_device)}</strong>
+            <div style="margin:6px 0;display:flex;gap:12px;flex-wrap:wrap">
+              <a href="${esc(fw)}" target="_blank" rel="noopener noreferrer">Download Official OpenWrt Firmware</a>
+              <a href="${esc(howto)}" target="_blank" rel="noopener noreferrer">Model Install How-To</a>
+              ${quick ? `<a href="${esc(quick)}" target="_blank" rel="noopener noreferrer">Beginner Flashing Guide</a>` : ""}
+            </div>
+            ${stepsHtml ? `<details><summary>Step-by-step OpenWrt flashing instructions</summary><ol>${stepsHtml}</ol></details>` : ""}
+          </div>
+        `;
+      }
       if (items.length > 0) {
         actWrap.style.display = "block";
         actList.innerHTML = items.map(it => `
@@ -224,6 +251,7 @@
             <h3>${esc(it.title)}</h3>
             <p>${esc(it.summary)}</p>
             <ol>${it.steps.map(st => `<li>${esc(st)}</li>`).join("")}</ol>
+            ${renderOpenWrt(it.openwrt)}
             ${it.detail ? `<details><summary>Show technical details</summary><code>${esc(it.detail)}</code></details>` : ""}
           </div>
         `).join("");

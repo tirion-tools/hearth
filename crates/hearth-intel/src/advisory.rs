@@ -264,6 +264,10 @@ pub struct RadarFinding {
     pub unpatchable_workaround: Option<String>,
     pub technical_detail: String,
     pub source_url: Option<String>,
+    /// Automatic official OpenWrt firmware selector & flashing how-to when the affected router
+    /// hardware is confirmed OpenWrt-compatible.
+    #[serde(default)]
+    pub openwrt_upgrade: Option<crate::openwrt::OpenWrtUpgradeGuide>,
 }
 
 /// Match discovered home devices against BOTH pre-emptive zero-day posture rules (zero CVE needed)
@@ -271,8 +275,14 @@ pub struct RadarFinding {
 pub fn evaluate_devices(devices: &[DeviceFingerprint], feed: &AdvisoryFeed) -> Vec<RadarFinding> {
     let mut out = Vec::new();
     let reference_year = (1970 + feed.created_unix / 31_557_600).max(2026) as u16;
+    let primary_gw_openwrt = devices
+        .iter()
+        .find(|d| d.is_gateway)
+        .and_then(crate::openwrt::lookup_openwrt_upgrade);
 
     for dev in devices {
+        let start_idx = out.len();
+
         // 1. Pre-emptive zero-day & fossil-age posture checks (catches exposed or abandoned devices
         //    even when no CVE entry exists for that specific model)
         evaluate_device_posture(dev, reference_year, &mut out);
@@ -293,7 +303,39 @@ pub fn evaluate_devices(devices: &[DeviceFingerprint], feed: &AdvisoryFeed) -> V
                     unpatchable_workaround: adv.unpatchable_workaround.clone(),
                     technical_detail: detail,
                     source_url: adv.source_url.clone(),
+                    openwrt_upgrade: None,
                 });
+            }
+        }
+
+        // 3. Automatically attach official OpenWrt firmware + flashing how-to links whenever
+        //    an affected router (or a local Wi-Fi security alert's gateway) is OpenWrt-compatible.
+        let dev_openwrt = if dev.is_gateway {
+            crate::openwrt::lookup_openwrt_upgrade(dev)
+        } else {
+            None
+        };
+        for finding in &mut out[start_idx..] {
+            let guide = if dev.is_gateway {
+                dev_openwrt.clone()
+            } else if finding.advisory_id == "HRT-POSTURE-WIFI-SECURITY" {
+                primary_gw_openwrt.clone()
+            } else {
+                None
+            };
+            if let Some(owrt) = guide {
+                let mut tip = format!(
+                    "Good news: your {} supports official OpenWrt firmware for long-term security updates. Download firmware: {} | Model How-To guide: {} | Beginner flashing guide: {}",
+                    owrt.matched_device,
+                    owrt.firmware_selector_url,
+                    owrt.device_howto_url,
+                    owrt.quick_start_url
+                );
+                if let Some(warn) = &owrt.revision_warning {
+                    tip.push_str(&format!(" ({warn})"));
+                }
+                finding.unpatchable_workaround = Some(tip);
+                finding.openwrt_upgrade = Some(owrt);
             }
         }
     }
@@ -346,6 +388,7 @@ fn evaluate_device_posture(
                 svc.raw_banner
             ),
             source_url: None,
+            openwrt_upgrade: None,
         });
     }
 
@@ -382,6 +425,7 @@ fn evaluate_device_posture(
                     svc.raw_banner
                 ),
                 source_url: None,
+                openwrt_upgrade: None,
             });
         }
     }
@@ -423,6 +467,7 @@ fn evaluate_device_posture(
                     pf.description
                 ),
                 source_url: None,
+                openwrt_upgrade: None,
             });
         }
     }
@@ -456,6 +501,7 @@ fn evaluate_device_posture(
                 svc.raw_banner
             ),
             source_url: None,
+            openwrt_upgrade: None,
         });
     }
 
@@ -495,6 +541,7 @@ fn evaluate_device_posture(
                 unpatchable_workaround: Some(OPENWRT_REPLACEMENT_TIP.to_string()),
                 technical_detail: format!("wifi_security={sig}"),
                 source_url: None,
+                openwrt_upgrade: None,
             });
         }
     }
@@ -684,6 +731,7 @@ fn evaluate_fossil_posture(
             tech_tags.join(",")
         ),
         source_url: None,
+        openwrt_upgrade: None,
     });
 }
 
@@ -1251,12 +1299,20 @@ mod tests {
             ..Default::default()
         };
         let findings_zbt = evaluate_devices(&[zbt_stock], &builtin_baseline_feed());
-        assert!(
-            findings_zbt
-                .iter()
-                .any(|f| f.advisory_id == "HRT-ADV-ZBT-ENDLESSDOORS"
-                    && f.urgency == AdvisoryUrgency::Urgent)
-        );
+        let zbt_finding = findings_zbt
+            .iter()
+            .find(|f| f.advisory_id == "HRT-ADV-ZBT-ENDLESSDOORS"
+                && f.urgency == AdvisoryUrgency::Urgent)
+            .expect("must flag Zbtlink ENDLESSDOORS");
+        let owrt_guide = zbt_finding
+            .openwrt_upgrade
+            .as_ref()
+            .expect("WE826 must automatically attach OpenWrt firmware & how-to links");
+        assert!(owrt_guide
+            .firmware_selector_url
+            .contains("firmware-selector.openwrt.org/?target=ramips/mt7620&id=zbtlink_zbt-we826-16m"));
+        assert!(owrt_guide.device_howto_url.contains("openwrt.org"));
+        assert!(!owrt_guide.flash_steps.is_empty());
 
         // 3. Same Zbtlink hardware AFTER user flashed clean official OpenWrt -> stays quiet!
         let zbt_openwrt = DeviceFingerprint {
